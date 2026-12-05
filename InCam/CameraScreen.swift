@@ -3629,6 +3629,14 @@ private struct ColorWorkspaceLauncher: View {
                         .transition(.scale.combined(with: .opacity))
                 }
             }
+            // A secondary pointer click is a useful simulator/Desktop stand-in
+            // for the touch-and-hold action. The UIKit recognizer passes
+            // primary clicks through to the enclosing Button, so a normal
+            // click still cycles looks.
+            .overlay {
+                SecondaryClickCapture(action: openWorkspaceFromSecondaryClick)
+                    .clipShape(Circle())
+            }
         }
         .buttonStyle(.plain)
         .animation(.interpolatingSpring(stiffness: 320, damping: 22), value: isHolding)
@@ -3651,6 +3659,64 @@ private struct ColorWorkspaceLauncher: View {
         .accessibilityValue(activeLookName ?? "Neutral")
         .accessibilityHint("Tap to cycle preview looks. Touch and hold to open the Camera Colors editor.")
         .accessibilityIdentifier("cameraColors.workspaceLauncher")
+    }
+
+    private func openWorkspaceFromSecondaryClick() {
+        suppressTap = true
+        withAnimation(.interpolatingSpring(stiffness: 320, damping: 22)) {
+            isHolding = true
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+            withAnimation(.interpolatingSpring(stiffness: 320, damping: 22)) {
+                isHolding = false
+            }
+            onOpenWorkspace()
+        }
+    }
+}
+
+/// Lets a mouse secondary click reach a SwiftUI control without swallowing
+/// primary finger/mouse events that the regular Button already owns.
+private struct SecondaryClickCapture: UIViewRepresentable {
+    let action: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(action: action)
+    }
+
+    func makeUIView(context: Context) -> SecondaryClickPassthroughView {
+        let view = SecondaryClickPassthroughView()
+        view.backgroundColor = .clear
+        let recognizer = UITapGestureRecognizer(target: context.coordinator,
+                                                 action: #selector(Coordinator.didSecondaryClick))
+        recognizer.buttonMaskRequired = .secondary
+        view.addGestureRecognizer(recognizer)
+        return view
+    }
+
+    func updateUIView(_ view: SecondaryClickPassthroughView, context: Context) {
+        context.coordinator.action = action
+    }
+
+    final class Coordinator: NSObject {
+        var action: () -> Void
+
+        init(action: @escaping () -> Void) {
+            self.action = action
+        }
+
+        @objc func didSecondaryClick() {
+            action()
+        }
+    }
+}
+
+private final class SecondaryClickPassthroughView: UIView {
+    /// Receive only a secondary pointer button. Returning nil for all normal
+    /// touches lets the SwiftUI Button behind this view handle ordinary taps.
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard event?.buttonMask.contains(.secondary) == true else { return nil }
+        return super.hitTest(point, with: event)
     }
 }
 

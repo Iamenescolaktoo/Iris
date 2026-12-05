@@ -487,3 +487,5 @@ Front/rear switching retains the established preview-session orientation path: a
 ## Mousepad Camera Colors interaction — December 4
 
 The circular Camera Colors control on the right mousepad has two deliberate actions: a short tap cycles through the built-in preview recipes, and a 0.45-second hold animates a yellow press ring before opening the full Camera Colors editor. The editor already supplies an explicit close (X) control, so the quick cycling action never needs to add or obscure a second panel. The small label beside the wheel reports the selected preview look. These are preview recipes only; they do not imply that the recorded camera file is color-graded.
+
+For simulator and pointer-driven development, a secondary mouse click now uses the same editor action as the hold gesture, including a short press-ring response. The transparent UIKit recognizer accepts only the secondary button and explicitly passes ordinary primary clicks/touches to the SwiftUI button beneath it, preserving tap-to-cycle. This is a testing convenience for a finger-first iPhone interaction; an actual iPhone requires a connected pointer device to generate a secondary click.
