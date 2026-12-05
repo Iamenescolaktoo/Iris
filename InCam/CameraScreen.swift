@@ -8,6 +8,10 @@ import UIKit
 // CameraController commands. It owns presentation state, not AVFoundation.
 
 struct CameraScreen: View {
+    private enum MonitoringRevealTarget: Equatable {
+        case storage, scope, audio
+    }
+
     @EnvironmentObject private var camera: CameraController
     @EnvironmentObject private var colors: CameraColorStore
     @EnvironmentObject private var shortcuts: ShortcutStore
@@ -17,25 +21,35 @@ struct CameraScreen: View {
     @ObservedObject private var orientation = CameraOrientation.shared
     @AppStorage("incam.controls.layout") private var controlLayout = CameraControlLayout.floating
     @AppStorage("incam.capture.photoEnabled") private var photoEnabled = false
-    @AppStorage("incam.composition.grid.mode") private var savedGridMode = GridMode.off.rawValue
-    @AppStorage("incam.composition.grid.last-mode") private var savedLastGridMode = GridMode.thirds.rawValue
-    @AppStorage("incam.composition.grid.density") private var savedGridDensity = 3
-    @AppStorage("incam.composition.level.enabled") private var levelEnabled = false
+    // Composition assistance is always present. It is no longer a selectable
+    // tool or a Settings option: the standard thirds guide and level aid are
+    // available whenever the camera opens.
+    @State private var levelEnabled = true
     @AppStorage("incam.monitor.scope.mode") private var savedSceneScopeMode = SceneScopeMode.off.rawValue
 
-    private var ratio: CompositionRatio { preferences.selectedRatio }
-    @State private var grid = GridMode.off
-    @State private var lastGrid = GridMode.thirds
-    @State private var gridTurnedOffAt: Date?
+    @State private var grid = GridMode.thirds
     @State private var gridDensity = 3
     @State private var expandedDock: DockItem?
     @State private var controlPage = CameraControlPage.whiteBalance
     @State private var showSettings = false
     @State private var audioInspectorOpen = false
-    @State private var showRatioRuler = false
-    @State private var showRatioChoices = false
-    @State private var showGridChoices = false
     @State private var showFormatChoices = false
+    @State private var storageCollapsed = false
+    @State private var audioCollapsed = false
+    /// A tucked monitor recalls from a transient black circle at the left
+    /// bezel; it is not a permanent side tab or a second widget.
+    @State private var monitoringBulgeAmount: CGFloat = 0
+    @State private var monitoringBulgeY: CGFloat = 0
+    @State private var monitoringRevealTarget: MonitoringRevealTarget?
+    @State private var monitoringRawRevealProgress: CGFloat = 0
+    @State private var floatingMonitoringBallLocation: CGPoint?
+    @State private var monitoringBallHoldScale: CGFloat = 1
+    @State private var monitoringBallDragScale: CGFloat = 1
+    @State private var monitoringBallHoldToken = UUID()
+    /// Every hidden monitor follows the same physical right-pull as the
+    /// black edge, so recall visibly unfolds its original compact rectangle.
+    @State private var monitoringRevealProgress: CGFloat = 0
+    @State private var monitoringRevealInProgress = false
     @State private var showScopeChoices = false
     /// The monitor may momentarily grow, without changing its analyser mode.
     @State private var sceneScopeExpanded = false
@@ -48,7 +62,11 @@ struct CameraScreen: View {
     @State private var focusTarget: CGPoint?
     @State private var focusTargetDismissWorkItem: DispatchWorkItem?
     @State private var focusInspector = false
-    @State private var focusInspectorDismissWorkItem: DispatchWorkItem?
+    /// SwiftUI can deliver a tap after a completed long press. Track that
+    /// completion so holding MF never also flips the lens back to AF.
+    @State private var focusHoldRecognized = false
+    @State private var focusControlPressed = false
+    @State private var focusHoldDragStart: Double?
     @State private var exposureInspector = false
     @State private var exposureTarget = CGPoint(x: 0.5, y: 0.5)
     @State private var exposureTargetPulse: CGFloat = 1
@@ -59,6 +77,8 @@ struct CameraScreen: View {
     @State private var cameraColorEditorOpen = false
     @State private var cameraColorEditorSlot: Int?
     @State private var colorWheelExpanded = false
+    @State private var mousepadColorLookIndex = 0
+    @State private var mousepadColorLookName: String?
     /// The image-based Color workspace is a separate full-screen task. It
     /// never attaches the optional live camera color renderer while open.
     @State private var colorWorkspaceOpen = false
@@ -97,7 +117,7 @@ struct CameraScreen: View {
             /// The visible right-hand mousepad is exactly 160 points wide.
             let rightControls: CGFloat = 160
             let leadingNotch: CGFloat = portrait ? 0 : 39
-            let previewFrame = PreviewLayout.frame(in: proxy.size, ratio: ratio, portrait: portrait,
+            let previewFrame = PreviewLayout.frame(in: proxy.size, portrait: portrait,
                                                   safeLeft: orientation.windowSafeAreaInsets.left,
                                                   safeRight: orientation.windowSafeAreaInsets.right,
                                                   adjustmentExpanded: adjustmentExpanded, rightControls: rightControls,
@@ -109,6 +129,31 @@ struct CameraScreen: View {
             /// The viewfinder stops before both the black notch and mousepad.
             /// `PreviewLayout` owns the same geometry used by the guides.
             let cameraWidth = previewFrame.width
+            // The Audio inspector intentionally overflows its compact
+            // launcher while keeping neighbouring HUD geometry fixed. The
+            // outside-tap catcher needs this full region to avoid dismissing
+            // Audio while a person selects Input, Output, or channel mode.
+            let audioInspectorHitRegion = CGRect(
+                x: previewFrame.minX,
+                y: previewFrame.maxY - 250,
+                width: 300,
+                height: 250
+            )
+            // `leadingNotch` is an internal layout inset, but the physical
+            // black bezel is every point from the screen edge to the actual
+            // preview edge. Use that real width for hit-testing and to keep
+            // the parked circle centered on the actual image boundary.
+            let monitoringBezelWidth = max(leadingNotch, previewFrame.minX)
+            // Balls live fully inside the preview—never in the black bezel—
+            // with a small four-point inset from the image's left edge.
+            let parkedBallX = previewFrame.minX + 32
+            // These are the actual centers of the fixed left monitoring rail,
+            // not guessed percentages of the display. A tucked notch must sit
+            // in the exact row its card occupies when visible.
+            let railTop: CGFloat = 9
+            let storageNotchY = previewFrame.minY + railTop + 32
+            let scopeNotchY = previewFrame.maxY + railTop - 103
+            let audioNotchY = previewFrame.maxY + railTop - 38
             let controlSurfaceFrame = CGRect(x: proxy.size.width - rightControls, y: 0,
                                              width: rightControls, height: proxy.size.height)
             let controlSurfaceLeading = controlSurfaceFrame.minX
@@ -125,17 +170,37 @@ struct CameraScreen: View {
             // 16:9 is shown as a true edge-to-edge preview crop: the camera
             // image fills the whole rounded viewport, with no blurred guide
             // bands or leftover edges. This changes preview only, not output.
-            let viewportAspect = cameraWidth / max(1, proxy.size.height)
-            let ratioPreviewZoom: CGFloat = !portrait && ratio == .sixteenNine
-                ? max(1, ratio.value / viewportAspect) : 1
+            let ratioPreviewZoom: CGFloat = 1
             ZStack {
                 // A physical black notch at the leading edge. It is outside
                 // the live viewport, matching the space reserved on the right.
                 if !portrait {
                     Color.black
-                        .frame(width: leadingNotch, height: proxy.size.height)
-                        .position(x: leadingNotch / 2, y: proxy.size.height / 2)
+                        .frame(width: monitoringBezelWidth, height: proxy.size.height)
+                        .position(x: monitoringBezelWidth / 2, y: proxy.size.height / 2)
                         .allowsHitTesting(false)
+
+                    // A folded widget becomes its own padded icon ball. It
+                    // is the only recall target—there is no separate rail
+                    // swipe or precision invisible hit zone.
+                    if storageCollapsed {
+                        parkedMonitoringBall(y: storageNotchY, ballX: parkedBallX,
+                                             icon: "internaldrive", target: .storage,
+                                             expandAtX: proxy.size.width / 2)
+                            .zIndex(28)
+                    }
+                    if sceneScopeCollapsed {
+                        parkedMonitoringBall(y: scopeNotchY, ballX: parkedBallX,
+                                             icon: "chart.bar.xaxis", target: .scope,
+                                             expandAtX: proxy.size.width / 2)
+                            .zIndex(28)
+                    }
+                    if audioCollapsed {
+                        parkedMonitoringBall(y: audioNotchY, ballX: parkedBallX,
+                                             icon: "waveform", target: .audio,
+                                             expandAtX: proxy.size.width / 2)
+                            .zIndex(28)
+                    }
                 }
                 viewfinder
                     .scaleEffect(ratioPreviewZoom)
@@ -157,8 +222,19 @@ struct CameraScreen: View {
                             // numeric ruler. Up/right raises it; down/left lowers it.
                             let targetSize = 44 * exposureTargetPulse
                             let halfSize = targetSize / 2
-                            RoundedRectangle(cornerRadius: 5)
-                                .stroke(.yellow, lineWidth: 1.5)
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 5)
+                                    .stroke(.yellow, lineWidth: 1.5)
+
+                                // Keep the established compact lock typeface,
+                                // but expose the actual EV correction being
+                                // held. This updates as the target is swiped.
+                                Text(lockedExposureReadout)
+                                    .font(.system(size: 8, weight: .semibold))
+                                    .foregroundStyle(.yellow)
+                                    .monospacedDigit()
+                                    .allowsHitTesting(false)
+                            }
                                 .frame(width: targetSize, height: targetSize)
                                 // Keep the visual square precise, but give a
                                 // thumb a forgiving transparent touch area.
@@ -183,10 +259,10 @@ struct CameraScreen: View {
                                             exposureTargetDragStartBias = camera.exposureBias
                                             exposureTargetLastStep = 0
                                         }
-                                        // Slide directly on the target: every 18 points changes
-                                        // exposure by 0.1 EV. This makes a long upward/downward
-                                        // drag feel continuous rather than acting as one button.
-                                        let step = Int((primary / 18).rounded(.towardZero))
+                                        // Eight points per 0.1 EV puts the full ±3.0 range
+                                        // inside one ordinary thumb sweep instead of requiring
+                                        // more vertical travel than the viewfinder offers.
+                                        let step = Int((primary / 8).rounded(.towardZero))
                                         guard step != exposureTargetLastStep,
                                               let startBias = exposureTargetDragStartBias else { return }
                                         exposureTargetLastStep = step
@@ -215,9 +291,8 @@ struct CameraScreen: View {
                 CompositionOverlay(safeLeft: orientation.windowSafeAreaInsets.left, safeRight: orientation.windowSafeAreaInsets.right,
                                    adjustmentExpanded: adjustmentExpanded, rightControls: rightControls,
                                    leadingNotch: leadingNotch,
-                                   framingEnabled: preferences.framingGuide, ratio: ratio, grid: grid, gridDensity: gridDensity, levelEnabled: levelEnabled,
+                                   grid: .thirds, gridDensity: 3, levelEnabled: true,
                                    roll: camera.levelRoll, pitch: camera.levelPitch, levelIsCentered: camera.levelIsCentered, isPortrait: portrait)
-                    .animation(.spring(response: 0.34, dampingFraction: 0.9), value: ratio)
 
                 // Draw the mousepad above the preview and its composition
                 // guides. The viewport no longer underlaps it, but rendering
@@ -234,8 +309,30 @@ struct CameraScreen: View {
                         .allowsHitTesting(false)
                 }
 
-                if adjustmentExpanded || focusInspector || exposureInspector || (AppFeatureAvailability.cameraColors && colorDockExpanded) || cameraColorProfilesOpen || cameraColorEditorOpen || audioInspectorOpen || showGridChoices || showRatioChoices || showFormatChoices || showScopeChoices || sceneScopeFocused || colorWheelExpanded || colorWorkspaceOpen {
-                    transientControlsDismissalLayer(cameraLeft: previewFrame.minX, cameraWidth: cameraWidth, height: proxy.size.height)
+                if adjustmentExpanded || focusInspector || exposureInspector || (AppFeatureAvailability.cameraColors && colorDockExpanded) || cameraColorProfilesOpen || cameraColorEditorOpen || audioInspectorOpen || showFormatChoices || showScopeChoices || sceneScopeFocused || colorWheelExpanded || colorWorkspaceOpen {
+                    transientControlsDismissalLayer(
+                        cameraLeft: previewFrame.minX,
+                        cameraWidth: cameraWidth,
+                        height: proxy.size.height,
+                        protectedAudioRegion: audioInspectorOpen ? audioInspectorHitRegion : nil
+                    )
+                }
+
+                // An open Audio or Scope inspector floats over the existing
+                // HUD. This non-interactive gradient separates the panel from
+                // the live image without moving any neighbouring control.
+                if audioInspectorOpen || sceneScopeExpanded {
+                    LinearGradient(
+                        colors: [.black.opacity(0.06), .black.opacity(0.50)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                    .frame(width: previewFrame.width, height: previewFrame.height)
+                    .clipShape(RoundedRectangle(cornerRadius: portrait ? 0 : 22, style: .continuous))
+                    .position(x: previewFrame.midX, y: previewFrame.midY)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+                    .zIndex(3)
                 }
 
                 mainCameraOverlay(previewFrame: previewFrame, portrait: portrait, leftInset: leftInset)
@@ -251,34 +348,12 @@ struct CameraScreen: View {
 
                 elapsedReadout
                     .position(x: previewFrame.midX,
-                              // Landscape: 12-point timecode's visual top is
-                              // on the Audio card's y = 9 top edge, rather
-                              // than centered through that 34-point card.
-                              y: previewFrame.minY + (portrait ? max(24, orientation.windowSafeAreaInsets.top + 22) : 16))
+                              // Give the 12-point timecode 1.5× its former
+                              // landscape top breathing room, independent of
+                              // the Audio card's alignment.
+                              y: previewFrame.minY + (portrait ? max(24, orientation.windowSafeAreaInsets.top + 22) : 22))
                     .allowsHitTesting(false)
                     .zIndex(4)
-
-                // The Grid icon opens two adjacent, one-value controls.
-                // Tapping either advances it through Settings' saved order;
-                // it never exposes a stack of every possible value.
-                if !portrait && showGridChoices {
-                    CompositionCyclingRow(ratio: ratio, grid: grid, levelEnabled: levelEnabled,
-                                          cycleRatio: cycleRatio, cycleGrid: cycleGrid,
-                                          toggleLevel: { levelEnabled.toggle() })
-                        // Grid is now the first upper-left tool. Start this
-                        // three-cell row after the button so Ratio, Grid, and
-                        // Level never overlap the source button or each other.
-                        //
-                        // The separate scope selector directly below Format
-                        // controls Waveform/Histogram and is not a framing guide.
-                        // Start this three-cell
-                        // row *after* that button, rather than on top of the
-                        // source button.
-                        // Anchor the chooser to the Grid tile's top-left
-                        // position; its first option begins just after Grid.
-                        .position(x: previewFrame.minX + 220, y: previewFrame.minY + 67)
-                        .zIndex(8)
-                }
 
                 if !portrait && showScopeChoices {
                     SceneScopeChoiceColumn(selection: sceneScopeMode, onSelect: updateSceneScopeFromPicker)
@@ -290,21 +365,17 @@ struct CameraScreen: View {
                 }
 
                 if !portrait {
-                    // A tap reveals the compact profile tray; holding opens
-                    // the separate image-recipe workspace. Neither route
-                    // turns on live or recorded camera color rendering.
+                    // Tap cycles a visible preview look directly on the
+                    // mousepad. Holding opens the separate editor page.
                     ColorWorkspaceLauncher(
                         diameter: railAccessoryDiameter,
-                        isExpanded: colorWheelExpanded,
+                        activeLookName: mousepadColorLookName,
                         onTap: {
                             dismissAdjustment()
                             audioInspectorOpen = false
-                            showGridChoices = false
                             showFormatChoices = false
                             showScopeChoices = false
-                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
-                                colorWheelExpanded.toggle()
-                            }
+                            cycleMousepadColorLook()
                         },
                         onOpenWorkspace: {
                             colorWheelExpanded = false
@@ -319,34 +390,18 @@ struct CameraScreen: View {
                               y: colorAccessoryY)
                     .zIndex(7)
 
-                    if colorWheelExpanded {
-                        ColorProfileTray(onOpenWorkspace: {
-                            colorWheelExpanded = false
-                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
-                                colorWorkspaceOpen = true
-                            }
-                        }, onDismiss: {
-                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
-                                colorWheelExpanded = false
-                            }
-                        })
-                        // The profile tray opens toward the image, where
-                        // there is room, while the wheel stays on the right.
-                        .position(x: controlSurfaceLeading - 64,
-                                  y: colorAccessoryY)
-                        .transition(.move(edge: .trailing).combined(with: .opacity))
+                    if let mousepadColorLookName {
+                        Text(mousepadColorLookName.uppercased())
+                            .font(.system(size: 8, weight: .bold, design: .rounded))
+                            .foregroundStyle(.yellow)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(.black.opacity(0.62), in: Capsule())
+                            .position(x: captureCenter.x - 54,
+                                      y: colorAccessoryY)
+                            .transition(.scale(scale: 0.84).combined(with: .opacity))
                         .zIndex(7)
                     }
-                }
-
-                if camera.exposureLocked {
-                    Text("AE LOCK")
-                        .font(.system(size: 8, weight: .semibold))
-                        .foregroundStyle(.yellow)
-                        .frame(width: 64, height: 28)
-                        .allowsHitTesting(false)
-                    .position(x: previewFrame.midX, y: previewFrame.minY + 52)
-                    .zIndex(5)
                 }
 
                 if !portrait {
@@ -362,31 +417,6 @@ struct CameraScreen: View {
                             // Settings, Record, and Gallery share one fixed
                             // vertical column through the grey control surface.
                             .position(x: captureCenter.x, y: 42)
-                    }
-                    if !camera.focusAuto {
-                        // Manual-focus gestures live behind the right-hand
-                        // controls. Empty mousepad taps return to the normal
-                        // Record presentation; a vertical swipe reopens the
-                        // ruler and adjusts focus even while recording. Its
-                        // hit area begins below Settings, so Settings remains
-                        // usable in MF instead of being covered by the pad.
-                        Color.clear
-                            .frame(width: rightControls, height: max(1, proxy.size.height - 96))
-                            .contentShape(Rectangle())
-                            .position(x: captureCenter.x, y: 96 + max(1, proxy.size.height - 96) / 2)
-                            .onTapGesture {
-                                cancelFocusInspectorDismissal()
-                                focusInspector = false
-                            }
-                            .gesture(DragGesture(minimumDistance: 6)
-                                .onChanged { drag in
-                                    cancelFocusInspectorDismissal()
-                                    focusInspector = true
-                                    let position = Float(min(1, max(0, 1 - drag.location.y / max(1, proxy.size.height))))
-                                    camera.setFocus(auto: false, position: position)
-                                }
-                                .onEnded { _ in scheduleFocusInspectorDismissal() })
-                            .zIndex(3)
                     }
                     if !focusInspector && !adjustmentExpanded && !colorDockExpanded {
                         // The MF pad intentionally takes Record's place while
@@ -413,25 +443,15 @@ struct CameraScreen: View {
                         }
                     }
                     if focusInspector {
-                        VStack(spacing: 5) {
-                            Text("FOCUS").font(.system(size: 10, weight: .medium))
-                            Text("FAR").font(.system(size: 9))
-                            PrecisionRuler(value: Binding(get: { Double(camera.focusPosition) }, set: {
-                                cancelFocusInspectorDismissal()
-                                camera.setFocus(auto: false, position: Float($0))
-                            }), range: 0...1, step: 0.02, verticalHeight: 112, showsValue: false) { _ in "Manual focus" }
-                                .environment(\.verticalCameraRuler, true)
-                                .accessibilityIdentifier("focus.manualRuler")
-                                .simultaneousGesture(DragGesture(minimumDistance: 0)
-                                    .onChanged { _ in cancelFocusInspectorDismissal() }
-                                    .onEnded { _ in scheduleFocusInspectorDismissal() })
-                            Text("NEAR").font(.system(size: 9))
-                        }
-                        .frame(width: 64)
-                        .foregroundStyle(InCamTheme.ivory)
-                        .shadow(color: .black, radius: 3, y: 1)
-                        .position(x: captureCenter.x, y: captureCenter.y - 18)
-                        .zIndex(5)
+                        ManualFocusHoldControl(position: Binding(get: { Double(camera.focusPosition) }, set: {
+                            camera.setFocus(auto: false, position: Float($0))
+                        }))
+                        // Keep the focused ruler beside the AF/MF control,
+                        // rather than replacing the whole right-side record
+                        // surface with a focus page.
+                        .position(x: previewFrame.maxX - 48, y: previewFrame.maxY - 126)
+                        .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .bottomTrailing)))
+                        .zIndex(6)
                     } else if AppFeatureAvailability.cameraColors && colorDockExpanded {
                         RightColorAdjustment(controls: colorControls)
                             .position(captureCenter)
@@ -533,7 +553,7 @@ struct CameraScreen: View {
             if !photoEnabled && camera.mode == .photo && !camera.isRecording { camera.toggleMode() }
             camera.setCaptureRotation(orientation.rotationAngle)
             camera.setLevelInterfaceOrientation(orientation.interfaceOrientation)
-            camera.setLevelMonitoringEnabled(levelEnabled)
+            camera.setLevelMonitoringEnabled(true)
             // Queue saved assist preferences before camera.start(). This lets
             // CameraController attach an enabled scope in its first session
             // transaction rather than beginning preview and reconfiguring it
@@ -544,9 +564,6 @@ struct CameraScreen: View {
             )
             updateOutputFraming()
             updateCameraActivity()
-            grid = GridMode(rawValue: savedGridMode) ?? .off
-            lastGrid = GridMode(rawValue: savedLastGridMode) ?? .thirds
-            gridDensity = min(6, max(2, savedGridDensity))
             if AppFeatureAvailability.cameraColors {
                 camera.setCameraColorRecipe(colorControls.recipe)
             } else {
@@ -575,31 +592,19 @@ struct CameraScreen: View {
             }
             if ProcessInfo.processInfo.arguments.contains("--show-exposure") { openExposure(at: CGPoint(x: 0.5, y: 0.5)) }
             if ProcessInfo.processInfo.arguments.contains("--show-exposure-right") { openExposure(at: CGPoint(x: 0.98, y: 0.5)) }
-            if ProcessInfo.processInfo.arguments.contains("--show-grids") { showGridChoices = true; grid = .diagonals }
+            if ProcessInfo.processInfo.arguments.contains("--show-grids") { grid = .thirds }
             #endif
         }
         .onChange(of: orientation.interfaceOrientation) { _, _ in
             focusTarget = nil
-            showRatioChoices = false
             showFormatChoices = false
             camera.setCaptureRotation(orientation.rotationAngle)
             camera.setLevelInterfaceOrientation(orientation.interfaceOrientation)
             openShortcutSide = nil
             shortcutAdjustment = nil
         }
-        .onChange(of: grid) { _, newValue in
-            savedGridMode = newValue.rawValue
-            if newValue != .off {
-                lastGrid = newValue
-                savedLastGridMode = newValue.rawValue
-            }
-        }
-        .onChange(of: gridDensity) { _, newValue in savedGridDensity = min(6, max(2, newValue)) }
-        .onChange(of: levelEnabled) { _, enabled in camera.setLevelMonitoringEnabled(enabled) }
         .onChange(of: camera.focusAuto) { _, isAuto in camera.setFocusPeakingEnabled(!isAuto) }
         .onChange(of: savedSceneScopeMode) { _, _ in camera.setSceneScopeMode(sceneScopeMode) }
-        .onChange(of: preferences.selectedRatio) { _, _ in updateOutputFraming() }
-        .onChange(of: preferences.saveFramedOutput) { _, _ in updateOutputFraming() }
         .onChange(of: colorControls.recipe) { _, recipe in
             guard AppFeatureAvailability.cameraColors else { return }
             camera.setCameraColorRecipe(recipe)
@@ -703,10 +708,6 @@ struct CameraScreen: View {
     private func mainCameraOverlay(previewFrame: CGRect, portrait: Bool, leftInset: CGFloat) -> some View {
         VStack(spacing: 0) {
             if portrait { topBar(isPortrait: true) }
-            if showRatioRuler && preferences.framingGuide && camera.mode == .photo {
-                AspectRatioRuler(selection: $preferences.selectedRatio, isPortrait: portrait)
-                    .transition(.move(edge: .top).combined(with: .opacity))
-            }
             Spacer(minLength: 20)
             if portrait { portraitCaptureCluster }
             bottomControls(isPortrait: portrait)
@@ -716,12 +717,10 @@ struct CameraScreen: View {
         .overlay {
             if !portrait {
                 // Keep monitoring controls against the left safe area.
-                // Align the entire left tool rail directly with the black
-                // notch boundary, rather than leaving an extra inner margin.
-                // Match the monitoring rail's leading inset to its top inset.
-                // This leaves one deliberate, even safe-area margin instead
-                // of a large empty strip beside the notch.
-                let railLeading: CGFloat = 9
+                // Give the monitoring cards a deliberate positive inset from
+                // the preview edge. Their former negative offset made the
+                // Storage, Scope, and Audio cards feel pressed into the bezel.
+                let railLeading: CGFloat = 8
                 // The first monitoring row shares the timer's visual band.
                 // A 34-point top row centered on the 26-point timer band.
                 let railTop: CGFloat = 9
@@ -750,21 +749,19 @@ struct CameraScreen: View {
     /// column: L/R audio, storage/time, composition controls and scopes.
     private var leftCaptureToolStack: some View {
         VStack(alignment: .leading, spacing: 7) {
-            HStack(alignment: .top, spacing: 24) {
-                audioMeterLauncher
-                CaptureStatusTile()
-            }
-            gridPicker
-            CaptureFormatToolStack(isExpanded: $showFormatChoices) {
+            CaptureInfoCard(isExpanded: $showFormatChoices,
+                            isCollapsed: $storageCollapsed,
+                            revealProgress: storageRevealProgress) {
                 dismissAdjustment()
                 clearFocusTarget()
-                showGridChoices = false
-                showRatioChoices = false
                 showScopeChoices = false
+                audioInspectorOpen = false
+                sceneScopeExpanded = false
+                sceneScopeFocused = false
             }
-            // Keep ordinary left-side controls fixed at the top. The scope is
-            // independently pinned to the preview's bottom-left, so opening
-            // it never pushes Audio, storage, Grid, or format controls.
+            // Keep ordinary left-side controls fixed at the top. The scope
+            // and lower audio meter are independent overlays, so their
+            // expansion never pushes Grid or capture-format controls.
             Spacer(minLength: 0)
             SceneScopeTool(mode: sceneScopeMode,
                            redSamples: camera.sceneScopeRedSamples,
@@ -772,29 +769,46 @@ struct CameraScreen: View {
                            blueSamples: camera.sceneScopeBlueSamples,
                            isExpanded: $sceneScopeExpanded,
                            isCollapsed: $sceneScopeCollapsed,
+                           revealProgress: sceneScopeRevealProgress,
                            isFocused: $sceneScopeFocused,
-                           onTap: activateSceneScope) { location in
+                           onTap: activateSceneScope,
+                           onRestore: restoreSceneScopeFromNotch,
+                           onSwipe: toggleSceneScopeMode) { location in
                 dismissAdjustment()
                 clearFocusTarget()
-                showGridChoices = false
-                showRatioChoices = false
                 showFormatChoices = false
                 sceneScopeFocused = true
                 sceneScopeMenuLocation = location
                 showScopeChoices = true
             }
-            // Pull the bottom-left monitor away from the rounded viewport
-            // corner while retaining its bottom anchor for upward growth.
-            .padding(.bottom, 18)
+            // Leave a gap between the monitor and the lower audio launcher.
+            .padding(.bottom, 8)
+            audioMeterLauncher
+                .padding(.bottom, 18)
         }
     }
 
-/// Audio is a compact live indicator at rest. Holding it reveals only its
-/// quick settings below the meter; the full vertical meter is not repeated.
+/// Audio is a compact horizontal indicator at rest. Tapping it reveals quick
+/// settings without leaving the live camera screen.
     private var audioMeterLauncher: some View {
-        AudioMeterLauncher(levels: camera.audioLevels, isExpanded: audioInspectorOpen) {
+        AudioMeterLauncher(levels: camera.audioLevels,
+                           isExpanded: audioInspectorOpen,
+                           isCollapsed: $audioCollapsed,
+                           revealProgress: audioRevealProgress) {
             toggleAudioInspector()
         }
+    }
+
+    private var storageRevealProgress: CGFloat {
+        monitoringRevealTarget == .storage && storageCollapsed ? monitoringRevealProgress : 0
+    }
+
+    private var sceneScopeRevealProgress: CGFloat {
+        monitoringRevealTarget == .scope && sceneScopeCollapsed ? monitoringRevealProgress : 0
+    }
+
+    private var audioRevealProgress: CGFloat {
+        monitoringRevealTarget == .audio && audioCollapsed ? monitoringRevealProgress : 0
     }
 
     @ViewBuilder
@@ -862,14 +876,11 @@ struct CameraScreen: View {
                     exposureReadouts
                     Spacer()
                 }
-                if !isPortrait { ratioButtons(isPortrait: false) }
                 if !isPortrait { modeAndSettings }
             }.frame(height: 44)
             if isPortrait {
                 HStack {
                     modeAndSettings
-                    Spacer(minLength: 6)
-                    ratioButtons(isPortrait: true)
                 }
             }
         }
@@ -881,6 +892,10 @@ struct CameraScreen: View {
             .font(.system(size: 12, weight: .semibold, design: .monospaced))
             .foregroundStyle(camera.isRecording ? InCamTheme.record : InCamTheme.ivory.opacity(0.76))
             .accessibilityIdentifier("status.elapsed")
+    }
+
+    private var lockedExposureReadout: String {
+        String(format: "%+.1f", camera.exposureBias)
     }
 
     private var exposureReadouts: some View {
@@ -1031,72 +1046,6 @@ struct CameraScreen: View {
         }
     }
 
-    @ViewBuilder private func ratioButtons(isPortrait: Bool) -> some View {
-        if preferences.framingGuide {
-            Button {
-                dismissAdjustment(); clearFocusTarget(); showGridChoices = false; showFormatChoices = false
-                showRatioChoices.toggle()
-            } label: {
-                VStack(spacing: 1) {
-                    Text(ratio.label(isPortrait: isPortrait)).font(.system(size: 11, weight: .semibold))
-                    Text("RATIO").font(.system(size: 7, weight: .medium))
-                }
-                .foregroundStyle(.yellow)
-                .frame(width: 64, height: 34)
-                .glass(in: RoundedRectangle(cornerRadius: 10), emphasized: true)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Framing ratio")
-            .accessibilityValue(ratio.rawValue)
-            .accessibilityHint("Tap to show saved ratio choices")
-            .accessibilityIdentifier("framing.choose")
-            .disabled(camera.isRecording)
-            .opacity(camera.isRecording ? 0.48 : 1)
-        }
-    }
-
-    private var gridPicker: some View {
-        Button {
-            // The grid icon is the composition entry point: it reveals one
-            // cycling Ratio button and one cycling Grid button beside it.
-            let opening = !showGridChoices
-            showFormatChoices = false
-            showGridChoices = opening
-            showRatioChoices = false
-            clearFocusTarget()
-        } label: {
-            GridChoiceIcon(mode: grid).frame(width: 16, height: 16)
-            .foregroundStyle(grid == .off ? InCamTheme.ivory : .yellow)
-            .frame(width: 64, height: 34)
-            .glass(in: RoundedRectangle(cornerRadius: 10), emphasized: grid != .off)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Composition grid")
-        .accessibilityValue(gridName(grid))
-        .accessibilityHint("Tap to show framing ratio and grid choices")
-        .accessibilityIdentifier("grid.choose")
-    }
-
-    // Advances through enabled composition ratios and refreshes any output-framing request.
-    private func cycleRatio() {
-        guard !camera.isRecording else { return }
-        let choices = preferences.ratioShortcuts
-        guard !choices.isEmpty else { return }
-        let index = choices.firstIndex(of: preferences.selectedRatio) ?? -1
-        preferences.selectedRatio = choices[(index + 1) % choices.count]
-    }
-
-    // Converts a grid enum into the compact label shown beside the grid button.
-    private func gridName(_ mode: GridMode) -> String {
-        switch mode {
-        case .off: return "Off"
-        case .thirds: return "Thirds"
-        case .golden: return "Golden Ratio"
-        case .spiral: return "Fibonacci Spiral"
-        case .diagonals: return "Diagonals"
-        }
-    }
-
     // Opens the zoom adjustment ruler and hides unrelated transient controls.
     private func openZoom() {
         controlPage = .zoom
@@ -1105,7 +1054,6 @@ struct CameraScreen: View {
 
     // Closes the expanded dock/inspector while retaining the camera's current values.
     private func dismissAdjustment() {
-        cancelFocusInspectorDismissal()
         focusInspector = false
         exposureInspector = false
         expandedDock = nil
@@ -1128,8 +1076,6 @@ struct CameraScreen: View {
         cameraColorProfilesOpen = false
         cameraColorEditorOpen = false
         audioInspectorOpen = false
-        showGridChoices = false
-        showRatioChoices = false
         showFormatChoices = false
         showScopeChoices = false
         sceneScopeMenuLocation = nil
@@ -1145,13 +1091,33 @@ struct CameraScreen: View {
         clearFocusTarget()
         colorDockExpanded = false
         cameraColorProfilesOpen = false
-        showRatioChoices = false
-        showGridChoices = false
         showFormatChoices = false
         showScopeChoices = false
         sceneScopeMenuLocation = nil
+        // Use one geometry spring in both directions. A fade-based close made
+        // the inspector look detached from its compact meter.
+        withAnimation(.interpolatingSpring(stiffness: 300, damping: 25)) {
+            sceneScopeExpanded = false
+            sceneScopeFocused = false
+            audioInspectorOpen.toggle()
+        }
         colorWheelExpanded = false
-        audioInspectorOpen.toggle()
+    }
+
+    /// Changes one light-weight preview recipe per tap. The optional live
+    /// renderer is enabled only for a look with visible adjustments; recording
+    /// continues to use the normal ungraded camera output.
+    private func cycleMousepadColorLook() {
+        let looks = CameraColorRecipe.starters
+        guard !looks.isEmpty else { return }
+        mousepadColorLookIndex = (mousepadColorLookIndex + 1) % looks.count
+        let look = looks[mousepadColorLookIndex]
+        colorControls.recipe = look
+        colorControls.loadedCustomSlot = nil
+        colorControls.cameraColorsEnabled = look.hasVisibleAdjustments
+        mousepadColorLookName = look.name
+        camera.setCameraColorRecipe(look)
+        camera.setCameraColorsPreviewEnabled(look.hasVisibleAdjustments)
     }
 
     /// Switches the scene analyser. The controller adds its video-data output
@@ -1163,25 +1129,29 @@ struct CameraScreen: View {
         sceneScopeMenuLocation = nil
     }
 
-    /// Taps use one predictable sequence: the folded circle restores the
-    /// Histogram, Histogram switches to Waveform, and Waveform returns to
-    /// Histogram. Horizontal swipes are not used to enlarge the monitor.
+    /// A normal tap opens the selected monitor. Mode selection belongs to the
+    /// deliberate double-tap/hold actions, never the ordinary reopen gesture.
     private func activateSceneScope(fromCollapsed: Bool) {
+        audioInspectorOpen = false
+        showFormatChoices = false
         sceneScopeFocused = true
         if fromCollapsed || sceneScopeMode == .off {
-            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
-                sceneScopeExpanded = false
-            }
             savedSceneScopeMode = SceneScopeMode.histogram.rawValue
-        } else {
-            // The scope now sits at the preview's bottom-left. Its bottom
-            // anchor stays fixed, so this larger monitor grows right and up.
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
-                sceneScopeExpanded = true
-            }
-            savedSceneScopeMode = sceneScopeMode == .histogram
-                ? SceneScopeMode.waveform.rawValue
-                : SceneScopeMode.histogram.rawValue
+        }
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+            sceneScopeExpanded = true
+        }
+    }
+
+    /// Double-tapping an open monitor switches only between the two live
+    /// analyzers. It leaves the monitor open and never folds it into a circle.
+    private func toggleSceneScopeMode() {
+        sceneScopeFocused = true
+        savedSceneScopeMode = sceneScopeMode == .waveform
+            ? SceneScopeMode.histogram.rawValue
+            : SceneScopeMode.waveform.rawValue
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+            sceneScopeExpanded = true
         }
     }
 
@@ -1190,6 +1160,264 @@ struct CameraScreen: View {
     /// tap still dismisses it through the normal transient-control path.
     private func updateSceneScopeFromPicker(_ mode: SceneScopeMode) {
         savedSceneScopeMode = mode.rawValue
+    }
+
+    /// Restores the compact scope from the notch without jumping directly to
+    /// its detailed editor. A subsequent tap on the compact rectangle opens
+    /// that detailed view, matching the other monitoring cards.
+    private func restoreSceneScopeFromNotch() {
+        if sceneScopeMode == .off {
+            savedSceneScopeMode = SceneScopeMode.histogram.rawValue
+        }
+        withAnimation(.spring(response: 0.22, dampingFraction: 0.84)) {
+            sceneScopeCollapsed = false
+            sceneScopeExpanded = false
+            sceneScopeFocused = true
+        }
+    }
+
+    private var hasHiddenMonitoringCard: Bool {
+        storageCollapsed || sceneScopeCollapsed || audioCollapsed
+    }
+
+    /// Restores the one monitor assigned to the pressed bezel segment.
+    private func restoreHiddenMonitoringCard(_ target: MonitoringRevealTarget,
+                                             opensDetail: Bool) {
+        let restoresStorage = target == .storage
+        let restoresScope = target == .scope
+        let restoresAudio = target == .audio
+        if restoresScope, sceneScopeCollapsed, sceneScopeMode == .off {
+            savedSceneScopeMode = SceneScopeMode.histogram.rawValue
+        }
+        withAnimation(.spring(response: 0.22, dampingFraction: 0.84)) {
+            if restoresStorage {
+                storageCollapsed = false
+                showFormatChoices = opensDetail
+            }
+            if restoresScope {
+                sceneScopeCollapsed = false
+                sceneScopeExpanded = opensDetail
+                sceneScopeFocused = true
+            }
+            if restoresAudio {
+                audioCollapsed = false
+                audioInspectorOpen = opensDetail
+            }
+        }
+    }
+
+    private func completeMonitoringReveal(at y: CGFloat, target: MonitoringRevealTarget) {
+        guard isMonitoringCardHidden(target), !monitoringRevealInProgress else { return }
+        // Passing halfway across the recall track lands in the detailed
+        // rectangle; a shorter successful pull lands in the compact one.
+        let opensDetail = monitoringRawRevealProgress >= 0.5
+        monitoringRevealInProgress = true
+        monitoringBulgeY = y
+        monitoringRevealTarget = target
+        let feedback = UIImpactFeedbackGenerator(style: .light)
+        feedback.prepare()
+        feedback.impactOccurred()
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.68)) {
+            monitoringBulgeAmount = 1
+            monitoringRevealProgress = 1
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+            restoreHiddenMonitoringCard(target, opensDetail: opensDetail)
+            // The recall circle relaxes after the card has started unfolding
+            // from that same edge.
+            withAnimation(.interpolatingSpring(stiffness: 280, damping: 21)) {
+                monitoringBulgeAmount = 0
+                monitoringRevealProgress = 0
+                monitoringRawRevealProgress = 0
+                floatingMonitoringBallLocation = nil
+            }
+            monitoringRevealInProgress = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
+                monitoringRevealTarget = nil
+            }
+        }
+    }
+
+    /// One continuous four-band touch rail in the black bezel. The visual
+    /// circles stay aligned to their cards, while these larger adjacent bands
+    /// make retrieval forgiving without needing a precision hit on a circle.
+    private func monitoringNotchRevealZone(storageY: CGFloat, scopeY: CGFloat,
+                                           audioY: CGFloat) -> some View {
+        GeometryReader { geometry in
+            let bandHeight = geometry.size.height / 4
+            VStack(spacing: 0) {
+                // #4 — Storage
+                notchRevealButton(label: "Restore storage", y: storageY,
+                                  target: .storage)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: bandHeight)
+                // #3 — deliberately empty. It reserves an inert section of
+                // the same continuous rail rather than creating a gap.
+                Color.clear
+                    .frame(maxWidth: .infinity)
+                    .frame(height: bandHeight)
+                    .allowsHitTesting(false)
+                // #2 — Histogram / Waveform
+                notchRevealButton(label: "Restore image scope", y: scopeY,
+                                  target: .scope)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: bandHeight)
+                // #1 — Audio
+                notchRevealButton(label: "Restore audio", y: audioY,
+                                  target: .audio)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: bandHeight)
+            }
+        }
+    }
+
+    private func isMonitoringCardHidden(_ target: MonitoringRevealTarget) -> Bool {
+        switch target {
+        case .storage: storageCollapsed
+        case .scope: sceneScopeCollapsed
+        case .audio: audioCollapsed
+        }
+    }
+
+    private func notchRevealButton(label: String, y: CGFloat,
+                                   target: MonitoringRevealTarget) -> some View {
+        // A nearly transparent painted rectangle—not `Color.clear`—keeps
+        // this topmost surface in SwiftUI's hit-testing tree above the live
+        // camera preview. It begins on the preview-facing half of the notch.
+        Rectangle().fill(.black.opacity(0.001))
+        .contentShape(Rectangle())
+        .allowsHitTesting(isMonitoringCardHidden(target))
+        .highPriorityGesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
+            .onChanged { gesture in
+                guard isMonitoringCardHidden(target), !monitoringRevealInProgress else { return }
+                monitoringBulgeY = y
+                monitoringRevealTarget = target
+                // The whole black band is a pickup area. Once held, the ball
+                // follows the thumb anywhere in the camera screen; it is no
+                // longer necessary to land a touch on its 40-point circle.
+                floatingMonitoringBallLocation = gesture.location
+                monitoringBulgeAmount = 1
+                monitoringRawRevealProgress = 0
+                monitoringRevealProgress = 0
+            }
+            .onEnded { gesture in
+                guard !monitoringRevealInProgress else { return }
+                // Lifting the ball restores the compact widget that owns
+                // this band. Its home is still deterministic after release.
+                completeMonitoringReveal(at: y, target: target)
+            })
+            .onLongPressGesture(minimumDuration: 0.35,
+                                maximumDistance: .greatestFiniteMagnitude,
+                                pressing: updateMonitoringBallHold,
+                                perform: {})
+            .simultaneousGesture(TapGesture().onEnded {
+                guard isMonitoringCardHidden(target), !monitoringRevealInProgress else { return }
+                completeMonitoringReveal(at: y, target: target)
+            })
+            .accessibilityLabel(label)
+            .accessibilityHint("Swipe right to restore this hidden monitoring control")
+    }
+
+    private func parkedMonitoringNotch(y: CGFloat, ballX: CGFloat) -> some View {
+        Circle()
+            .fill(.black)
+            .frame(width: 40, height: 40)
+            // A fixed left-edge home with visible padding, so this reads as
+            // an intentional ball rather than a clipped or hidden tab.
+            .position(x: ballX, y: y)
+            .allowsHitTesting(false)
+            .transition(.scale(scale: 0.05))
+    }
+
+    private func updateMonitoringBallHold(_ pressing: Bool) {
+        monitoringBallHoldToken = UUID()
+        let token = monitoringBallHoldToken
+        guard pressing else {
+            withAnimation(.interpolatingSpring(stiffness: 320, damping: 24)) {
+                monitoringBallHoldScale = 1
+            }
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            guard monitoringBallHoldToken == token, monitoringRevealTarget != nil else { return }
+            withAnimation(.easeInOut(duration: 0.15).repeatForever(autoreverses: true)) {
+                monitoringBallHoldScale = 1.14
+            }
+        }
+    }
+
+    /// The only recall control: a real icon ball with a generous 56-point
+    /// target. It can be tapped to restore its compact widget, or dragged
+    /// across screen center to grow directly into that widget's detail view.
+    private func parkedMonitoringBall(y: CGFloat, ballX: CGFloat, icon: String,
+                                      target: MonitoringRevealTarget,
+                                      expandAtX: CGFloat) -> some View {
+        let home = CGPoint(x: ballX, y: y)
+        let location = monitoringRevealTarget == target
+            ? (floatingMonitoringBallLocation ?? home) : home
+
+        return ZStack {
+            Circle()
+                .fill(InCamTheme.graphite.opacity(0.96))
+                .glass(in: Circle(), emphasized: true)
+            Image(systemName: icon)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(InCamTheme.ivory)
+        }
+        .frame(width: 56, height: 56)
+        .contentShape(Circle())
+        .scaleEffect(monitoringBallHoldScale * monitoringBallDragScale)
+        .position(location)
+        .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
+            .onChanged { gesture in
+                guard isMonitoringCardHidden(target) else { return }
+                monitoringRevealTarget = target
+                floatingMonitoringBallLocation = gesture.location
+                monitoringBulgeY = y
+                let span = max(1, expandAtX - home.x)
+                let progress = min(1, max(0, (gesture.location.x - home.x) / span))
+                // The ball visibly grows under the thumb before it becomes
+                // the full rectangle at the screen-center threshold.
+                monitoringBallDragScale = 1 + progress * 0.34
+
+                // Crossing the center is an intentional, immediate request
+                // for the full rectangle—not another hidden swipe threshold.
+                if gesture.location.x >= expandAtX {
+                    restoreHiddenMonitoringCard(target, opensDetail: true)
+                    monitoringRevealTarget = nil
+                    floatingMonitoringBallLocation = nil
+                    monitoringBallDragScale = 1
+                }
+            }
+            .onEnded { gesture in
+                guard isMonitoringCardHidden(target) else { return }
+                let travel = hypot(gesture.translation.width, gesture.translation.height)
+                if travel < 6 {
+                    // A normal tap brings back the source compact card.
+                    restoreHiddenMonitoringCard(target, opensDetail: false)
+                }
+                // Any short drag that does not reach center magnetically
+                // returns to this ball's padded left-edge home.
+                withAnimation(.interpolatingSpring(stiffness: 320, damping: 24)) {
+                    monitoringRevealTarget = nil
+                    floatingMonitoringBallLocation = nil
+                    monitoringBallDragScale = 1
+                }
+            })
+        .onLongPressGesture(minimumDuration: 0.35,
+                            maximumDistance: .greatestFiniteMagnitude,
+                            pressing: updateMonitoringBallHold) {
+            // A held ball is an explicit compact restore, avoiding a fussy
+            // requirement to move before the widget is usable again.
+            guard isMonitoringCardHidden(target) else { return }
+            restoreHiddenMonitoringCard(target, opensDetail: false)
+            monitoringRevealTarget = nil
+            floatingMonitoringBallLocation = nil
+            monitoringBallDragScale = 1
+        }
+        .accessibilityLabel("\(icon) monitor ball")
+        .accessibilityHint("Tap to restore the compact widget, or drag toward screen center to expand it")
+        .transition(.scale(scale: 0.05))
     }
 
     /// A focus target confirms the tap briefly, then fades away without
@@ -1204,31 +1432,10 @@ struct CameraScreen: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.25, execute: work)
     }
 
-    /// The ruler is a temporary second view over Record. Moving it locks the
-    /// chosen focus position; releasing it for a moment restores Record while
-    /// leaving that manual focus intact, including during a recording.
-    // Delays focus-inspector dismissal briefly so a drag can finish before Record returns.
-    private func scheduleFocusInspectorDismissal() {
-        focusInspectorDismissWorkItem?.cancel()
-        let work = DispatchWorkItem { focusInspector = false }
-        focusInspectorDismissWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
-    }
-
-    // Cancels the pending focus-inspector timeout when the person resumes touching the control.
-    private func cancelFocusInspectorDismissal() {
-        focusInspectorDismissWorkItem?.cancel()
-        focusInspectorDismissWorkItem = nil
-    }
-
-    // Sends the selected composition aspect to the controller's output-framing save path.
+    // Ratio selection is no longer exposed; retain the full captured frame.
     private func updateOutputFraming() {
-        guard !camera.isRecording, preferences.framingGuide else {
-            if !camera.isRecording { camera.setOutputFraming(aspect: nil) }
-            return
-        }
-        let aspect = orientation.interfaceOrientation.isPortrait ? 1 / ratio.value : ratio.value
-        camera.setOutputFraming(aspect: aspect)
+        guard !camera.isRecording else { return }
+        camera.setOutputFraming(aspect: nil)
     }
 
     // Removes focus-target UI only; it intentionally leaves the lens focus where it was set.
@@ -1243,7 +1450,8 @@ struct CameraScreen: View {
     /// avoids the physical-device compiler timing out while preserving its
     /// single-tap dismissal and double-tap exposure-lock behavior.
     // Defines the transparent viewfinder tap region used to dismiss temporary controls.
-    private func transientControlsDismissalLayer(cameraLeft: CGFloat, cameraWidth: CGFloat, height: CGFloat) -> some View {
+    private func transientControlsDismissalLayer(cameraLeft: CGFloat, cameraWidth: CGFloat, height: CGFloat,
+                                                 protectedAudioRegion: CGRect?) -> some View {
         Color.black.opacity(0.001)
             .contentShape(Rectangle())
             // Keep this invisible tap catcher inside the live image. A
@@ -1254,8 +1462,10 @@ struct CameraScreen: View {
                 switch value {
                 case .first(let tap):
                     guard tap.location.x >= cameraLeft, tap.location.x <= cameraLeft + cameraWidth else { return }
+                    guard protectedAudioRegion?.contains(tap.location) != true else { return }
                     openExposure(at: CGPoint(x: (tap.location.x - cameraLeft) / cameraWidth, y: tap.location.y / height))
-                case .second:
+                case .second(let tap):
+                    guard protectedAudioRegion?.contains(tap.location) != true else { return }
                     dismissTransientControls()
                 }
             })
@@ -1264,44 +1474,78 @@ struct CameraScreen: View {
     }
 
     private var previewFocusModes: some View {
-        Button {
+        HStack(spacing: 3) {
+            Text(camera.focusAuto ? "AF" : "MF")
+            if !camera.focusAuto {
+                Image(systemName: "arrow.up.and.down")
+                    .font(.system(size: 8, weight: .bold))
+            }
+        }
+        .font(.system(size: 11, weight: .semibold))
+        .foregroundStyle(.yellow)
+        .frame(width: 64, height: 34)
+        .background(Color.yellow.opacity(camera.focusAuto ? 0.12 : 0.19), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .glass(in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .scaleEffect(focusControlPressed ? 0.92 : 1)
+        .animation(.spring(response: 0.20, dampingFraction: 0.72), value: focusControlPressed)
+        .animation(.easeInOut(duration: 0.18), value: camera.focusAuto)
+        .onTapGesture {
+            if focusHoldRecognized {
+                focusHoldRecognized = false
+                return
+            }
             dismissAdjustment()
             colorDockExpanded = false
             cameraColorProfilesOpen = false
-            showGridChoices = false
-            showRatioChoices = false
             focusTarget = nil
-            // One explicit toggle: AF returns to continuous autofocus; MF
-            // locks the current lens position and opens its thumb ruler.
+            // A normal tap changes the focus mode only. Manual focus stays
+            // clean until the user deliberately holds MF for its ruler.
             if camera.focusAuto {
                 camera.setFocus(auto: false, position: camera.focusPosition)
-                focusInspector = true
             } else {
-                cancelFocusInspectorDismissal()
                 camera.setFocus(auto: true)
                 focusInspector = false
             }
-        } label: {
-            HStack(spacing: 3) {
-                Text(camera.focusAuto ? "AF" : "MF")
-                if !camera.focusAuto {
-                    Image(systemName: "arrow.up.and.down")
-                        .font(.system(size: 8, weight: .bold))
-                }
-            }
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.yellow)
-                .frame(width: 64, height: 34)
-                .background(Color.yellow.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .glass(in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .onLongPressGesture(minimumDuration: 0.45, maximumDistance: 120, pressing: { isPressing in
+            focusControlPressed = isPressing
+            // The panel appears after a responsive hold and
+            // follows the finger: lifting closes it immediately, even while
+            // recording. This is intentionally not a full-screen sheet.
+            guard !isPressing, focusInspector else { return }
+            withAnimation(.easeOut(duration: 0.12)) { focusInspector = false }
+        }, perform: {
+            guard !camera.focusAuto else { return }
+            focusHoldRecognized = true
+            let feedback = UIImpactFeedbackGenerator(style: .medium)
+            feedback.prepare()
+            feedback.impactOccurred()
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
+                focusInspector = true
+            }
+        })
+        // Once the hold has opened MF, the same finger scrolls the ruler.
+        // This mirrors the mousepad-style dial: ticks travel beneath the
+        // fixed marker without asking the user to lift and touch a new view.
+        .simultaneousGesture(DragGesture(minimumDistance: 0)
+            .onChanged { drag in
+                guard focusInspector, !camera.focusAuto else { return }
+                if focusHoldDragStart == nil {
+                    focusHoldDragStart = Double(camera.focusPosition)
+                }
+                guard let start = focusHoldDragStart else { return }
+                let raw = start + Double(drag.translation.height) / 110
+                camera.setFocus(auto: false, position: Float(min(1, max(0, raw))))
+            }
+            .onEnded { _ in
+                focusHoldDragStart = nil
+            })
         .accessibilityLabel("Focus mode")
         .accessibilityValue(camera.focusAuto ? "AF" : "MF")
         .accessibilityHint(camera.focusAuto
-            ? "Tap to lock manual focus and open the focus ruler"
-            : "Tap for continuous autofocus. While recording, drag vertically on the right control area to adjust manual focus")
+            ? "Tap to lock manual focus"
+            : "Tap for continuous autofocus. Hold to adjust manual focus while recording")
         .accessibilityIdentifier("focus.toggle")
     }
 
@@ -1311,8 +1555,6 @@ struct CameraScreen: View {
         focusTarget = exposureTarget
         dismissAdjustment()
         colorDockExpanded = false
-        showGridChoices = false
-        showRatioChoices = false
         camera.lockExposure(at: devicePoint)
     }
 
@@ -1488,12 +1730,12 @@ struct CameraScreen: View {
 
             if !isPortrait {
             HStack {
-                if preferences.showCustom1 && shortcuts.c1.contains(where: { $0 != .unassigned }) {
+                if preferences.showCustom1 && hasActiveShortcut(shortcuts.c1) {
                 ShortcutArc(side: .leading, name: shortcuts.c1Name, actions: shortcuts.c1, openSide: $openShortcutSide, onSelect: activateShortcut)
                     .offset(x: isPortrait ? -6 : -10, y: 12)
                 }
                 Spacer()
-                if preferences.showCustom2 && shortcuts.c2.contains(where: { $0 != .unassigned }) {
+                if preferences.showCustom2 && hasActiveShortcut(shortcuts.c2) {
                 ShortcutArc(side: .trailing, name: shortcuts.c2Name, actions: shortcuts.c2, openSide: $openShortcutSide, onSelect: activateShortcut)
                     .offset(x: isPortrait ? 6 : 10, y: 12)
                 }
@@ -1506,9 +1748,9 @@ struct CameraScreen: View {
             }
             } else {
                 HStack {
-                    if preferences.showCustom1 && shortcuts.c1.contains(where: { $0 != .unassigned }) { portraitShortcut(.leading) }
+                    if preferences.showCustom1 && hasActiveShortcut(shortcuts.c1) { portraitShortcut(.leading) }
                     Spacer()
-                    if preferences.showCustom2 && shortcuts.c2.contains(where: { $0 != .unassigned }) { portraitShortcut(.trailing) }
+                    if preferences.showCustom2 && hasActiveShortcut(shortcuts.c2) { portraitShortcut(.trailing) }
                 }
                 .offset(y: -62)
                 .allowsHitTesting(expandedDock == nil)
@@ -1517,7 +1759,6 @@ struct CameraScreen: View {
             if !isPortrait, let shortcutAdjustment {
                 ShortcutAdjustmentRail(
                     selection: shortcutAdjustment,
-                    ratio: $preferences.selectedRatio,
                     grid: $grid,
                     gridDensity: $gridDensity,
                     onClose: { self.shortcutAdjustment = nil })
@@ -1535,6 +1776,12 @@ struct CameraScreen: View {
     }
 
     // Creates a portrait-safe shortcut arc anchored to the requested screen side.
+    private func hasActiveShortcut(_ actions: [ShortcutAction]) -> Bool {
+        actions.contains { action in
+            action != .unassigned && ![.aspectRatio, .grid, .level].contains(action)
+        }
+    }
+
     private func portraitShortcut(_ side: ShortcutSide) -> some View {
         let actions = (side == .leading ? shortcuts.c1 : shortcuts.c2).enumerated().filter { $0.element != .unassigned }
         let name = side == .leading ? shortcuts.c1Name : shortcuts.c2Name
@@ -1557,23 +1804,15 @@ struct CameraScreen: View {
         }
     }
 
-    // Cycles grid visibility/mode and persists the chosen composition overlay state.
-    private func cycleGrid() {
-        let active = GridMode.choices
-        let index = active.firstIndex(of: grid) ?? -1
-        let next = active[(index + 1) % active.count]
-        if next != .off { lastGrid = next }
-        grid = next
-    }
-
     // Dispatches a selected shortcut to the matching camera or presentation action.
     private func activateShortcut(_ action: ShortcutAction, index: Int, side: ShortcutSide) {
         let supportsRail: Bool
         switch action {
         case .unassigned: supportsRail = false
-        case .aspectRatio:
-            showRatioRuler = false
-            supportsRail = true
+        case .aspectRatio, .grid, .level:
+            // Ratio, Grid, and Level are automatic overlays. Old shortcut
+            // assignments remain inert instead of resurfacing hidden choices.
+            supportsRail = false
         case .whiteBalance, .shutter, .iso:
             let item: DockItem = action == .whiteBalance ? .whiteBalance : (action == .iso ? .iso : .shutter)
             controlPage = CameraControlPage(item)
@@ -1583,18 +1822,10 @@ struct CameraScreen: View {
             controlPage = .cameraColor
             expandedDock = .cameraColor
             supportsRail = false
-        case .grid:
-            if orientation.interfaceOrientation.isPortrait { cycleGrid() }
-            else if grid == .off { grid = lastGrid }
-            supportsRail = true
-        case .level:
-            levelEnabled.toggle()
-            supportsRail = false
         case .focus, .exposureCompensation:
             supportsRail = false
         }
         if orientation.interfaceOrientation.isPortrait {
-            if action == .aspectRatio { showRatioRuler = true }
             shortcutAdjustment = nil
             return
         }
@@ -1617,7 +1848,6 @@ struct CameraScreen: View {
         return String(format: "%02d:%02d:%02d:%02d", hours, minutes, seconds, frames)
     }
 }
-
 /// Camera Control / supported hardware capture events are routed through the
 /// same capture path as the red button. Unsupported iPhones keep the regular
 /// on-screen controls without a fallback gesture that could steal volume keys.
@@ -1701,7 +1931,6 @@ private struct ShortcutAdjustment: Equatable {
 private struct ShortcutAdjustmentRail: View {
     @EnvironmentObject private var camera: CameraController
     let selection: ShortcutAdjustment
-    @Binding var ratio: CompositionRatio
     @Binding var grid: GridMode
     @Binding var gridDensity: Int
     let onClose: () -> Void
@@ -1892,7 +2121,6 @@ private struct ShortcutLeader: ViewModifier {
 private extension ShortcutAdjustmentRail {
     var title: String {
         switch selection.action {
-        case .aspectRatio: return "ASPECT"
         case .whiteBalance: return "WHITE BALANCE"
         case .shutter: return "SHUTTER"
         case .iso: return "ISO"
@@ -1903,7 +2131,6 @@ private extension ShortcutAdjustmentRail {
 
     var valueLabel: String {
         switch selection.action {
-        case .aspectRatio: return ratio.rawValue
         case .whiteBalance: return "\(Int(camera.temperature)) K"
         case .shutter: return "1/\(max(1, Int(pow(2, shutterStops).rounded())))"
         case .iso: return "\(Int(camera.iso))"
@@ -1914,7 +2141,6 @@ private extension ShortcutAdjustmentRail {
 
     var valueRange: ClosedRange<Double> {
         switch selection.action {
-        case .aspectRatio: return 0...Double(CompositionRatio.allCases.count - 1)
         case .whiteBalance: return 2_000...10_000
         case .shutter:
             let range = camera.capabilities.manualExposureRange
@@ -1927,7 +2153,6 @@ private extension ShortcutAdjustmentRail {
 
     var steps: Int {
         switch selection.action {
-        case .aspectRatio: return CompositionRatio.allCases.count
         case .grid: return 5
         default: return 11
         }
@@ -1939,10 +2164,6 @@ private extension ShortcutAdjustmentRail {
 
     var valueBinding: Binding<Double> {
         switch selection.action {
-        case .aspectRatio:
-            return Binding(
-                get: { Double(CompositionRatio.allCases.firstIndex(of: ratio) ?? 0) },
-                set: { ratio = CompositionRatio.allCases[min(CompositionRatio.allCases.count - 1, max(0, Int($0.rounded())))] })
         case .whiteBalance:
             return Binding(
                 get: { Double(camera.temperature) },
@@ -2046,11 +2267,16 @@ private struct CameraFlipControl: View {
 
     var body: some View {
         Button { camera.toggleCameraPosition() } label: {
-            Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
-                .font(.system(size: diameter * 0.58, weight: .semibold))
-                .foregroundStyle(InCamTheme.ivory)
-                .frame(width: diameter, height: diameter)
-                .glass(in: Circle())
+            ZStack {
+                Circle()
+                    .fill(InCamTheme.ivory.opacity(0.13))
+                Circle()
+                    .stroke(InCamTheme.ivory.opacity(0.16), lineWidth: 1)
+                Image(systemName: "arrow.triangle.2.circlepath")
+                    .font(.system(size: diameter * 0.48, weight: .semibold))
+                    .foregroundStyle(InCamTheme.ivory.opacity(0.68))
+            }
+            .frame(width: diameter, height: diameter)
         }
         .buttonStyle(PressScaleStyle())
         .disabled(camera.isRecording)
@@ -2234,80 +2460,236 @@ private struct ZoomLauncher: View {
     }
 }
 
+/// A transient, Apple-style manual-focus aid. It appears only for the active
+/// one-second press on MF, leaves the viewfinder and Record control exposed,
+/// and adjusts the same hardware lens position used during recording.
+private struct ManualFocusHoldControl: View {
+    @Binding var position: Double
+
+    var body: some View {
+        VStack(spacing: 4) {
+            Text("FOCUS")
+                .font(.system(size: 9, weight: .semibold, design: .rounded))
+                .foregroundStyle(InCamTheme.ivory.opacity(0.82))
+            Text("FAR")
+                .font(.system(size: 7, weight: .medium, design: .rounded))
+                .foregroundStyle(InCamTheme.ivory.opacity(0.56))
+            PrecisionRuler(value: $position, range: 0...1, step: 0.02,
+                           verticalHeight: 92, showsValue: false) { _ in "Manual focus" }
+                .environment(\.verticalCameraRuler, true)
+                .accessibilityIdentifier("focus.manualRuler")
+            Text("NEAR")
+                .font(.system(size: 7, weight: .medium, design: .rounded))
+                .foregroundStyle(InCamTheme.ivory.opacity(0.56))
+        }
+        .frame(width: 56)
+        .padding(.vertical, 8)
+        .background(.black.opacity(0.46), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .glass(in: RoundedRectangle(cornerRadius: 14, style: .continuous), emphasized: true)
+        .shadow(color: .black.opacity(0.4), radius: 6, y: 2)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Manual focus")
+    }
+}
+
 /// The readable capture card that anchors the monitoring HUD. Its collapsed
 /// state reports the active format; a tap opens only device-supported choices
 /// rather than promising modes the active camera cannot use.
 private struct CaptureInfoCard: View {
     @EnvironmentObject private var camera: CameraController
     @Binding var isExpanded: Bool
+    @Binding var isCollapsed: Bool
+    /// While tucked away, this is driven directly by the left-bezel swipe.
+    /// It deliberately has no animation modifier: the card must match the
+    /// thumb one-for-one until the release spring takes over.
+    let revealProgress: CGFloat
     let onOpen: () -> Void
+    private let hideThreshold: CGFloat = 58
+    @State private var dragOffset: CGSize = .zero
+    @State private var isFoldingIntoCircle = false
+    @State private var holdNudge: CGFloat = 0
+    @State private var holdToken = UUID()
 
     private var freeStorageText: String {
         let values = try? FileManager.default.attributesOfFileSystem(forPath: NSHomeDirectory())
-        guard let free = values?[.systemFreeSize] as? NSNumber else { return "Storage unavailable" }
-        return ByteCountFormatter.string(fromByteCount: free.int64Value, countStyle: .file) + " free"
+        guard let free = values?[.systemFreeSize] as? NSNumber else { return "—" }
+        return ByteCountFormatter.string(fromByteCount: free.int64Value, countStyle: .file)
+    }
+
+    /// A format-aware estimate. The card makes it explicit that changing
+    /// resolution, frame rate, or codec changes the remaining record time.
+    private var estimatedTimeLeft: String {
+        let values = try? FileManager.default.attributesOfFileSystem(forPath: NSHomeDirectory())
+        guard let free = values?[.systemFreeSize] as? NSNumber else { return "—" }
+        let baseMegabits: Double
+        switch camera.videoResolution {
+        case .p720: baseMegabits = 5
+        case .p1080: baseMegabits = 12
+        case .p4K: baseMegabits = 35
+        }
+        let rateFactor = max(0.5, Double(camera.frameRate) / 30)
+        let codecFactor = camera.videoCodec == .hevc ? 0.65 : 1.0
+        let seconds = Double(truncating: free) * 8 / (baseMegabits * rateFactor * codecFactor * 1_000_000)
+        let hours = Int(seconds) / 3_600
+        if hours >= 24 { return "\(hours / 24)d \((hours % 24))h" }
+        if hours >= 1 { return "\(hours)h \((Int(seconds) % 3_600) / 60)m" }
+        return "\(max(1, Int(seconds) / 60))m"
+    }
+
+    private var usedStorageFraction: CGFloat {
+        let values = try? FileManager.default.attributesOfFileSystem(forPath: NSHomeDirectory())
+        guard let total = values?[.systemSize] as? NSNumber,
+              let free = values?[.systemFreeSize] as? NSNumber,
+              total.doubleValue > 0 else { return 0 }
+        return min(1, max(0, 1 - free.doubleValue / total.doubleValue))
     }
 
     var body: some View {
-        Button {
-            let opening = !isExpanded
-            isExpanded.toggle()
-            if opening { onOpen() }
-        } label: {
-            VStack(alignment: .leading, spacing: isExpanded ? 14 : 4) {
-                if isExpanded {
-                    expandedHeader
-                    Divider().overlay(InCamTheme.ivory.opacity(0.16))
-                    optionRow(title: "RESOLUTION", values: camera.availableVideoResolutions.map(\.rawValue), selected: camera.videoResolution.rawValue) { value in
-                        if let resolution = VideoResolution(rawValue: value) { camera.setVideoResolution(resolution) }
-                    }
-                    optionRow(title: "FRAME RATE", values: camera.capabilities.frameRates.map { String(format: "%g", $0) }, selected: String(format: "%g", camera.frameRate)) { value in
-                        if let rate = Int(value) { camera.setFrameRate(rate) }
-                    }
-                    optionRow(title: "CODEC", values: camera.availableVideoCodecs.map(\.compactLabel), selected: camera.videoCodec.compactLabel) { value in
-                        if let codec = camera.availableVideoCodecs.first(where: { $0.compactLabel == value }) { camera.setVideoCodec(codec) }
-                    }
-                    optionRow(title: "COLOR SPACE", values: ["SDR", "LOG"], selected: camera.logModeEnabled ? "LOG" : "SDR") { value in
-                        camera.setLogModeEnabled(value == "LOG")
-                    }
-                } else {
-                    HStack(alignment: .top) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("iPhone")
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(InCamTheme.ivory.opacity(0.66))
-                            Text(freeStorageText)
-                                .font(.system(size: 19, weight: .bold, design: .rounded))
-                            Text("\(camera.videoResolution.rawValue) · \(String(format: "%g", camera.frameRate)) · \(camera.videoCodec.compactLabel) · \(camera.logModeEnabled ? "LOG" : "SDR")")
-                                .font(.system(size: 9, weight: .medium))
-                                .foregroundStyle(InCamTheme.ivory.opacity(0.62))
-                                .lineLimit(1)
+        Group {
+            if isCollapsed {
+                // The recall ball is rendered by CameraScreen over the live
+                // preview. Keep only this layout placeholder in the rail so
+                // a hidden card cannot leave a second visible surface behind.
+                Color.clear.frame(width: 132, height: 64)
+            } else {
+                ZStack(alignment: .topLeading) {
+                    RoundedRectangle(cornerRadius: isExpanded ? 16 : 14, style: .continuous)
+                        .fill(InCamTheme.graphite.opacity(isExpanded ? 0.90 : 0.60))
+                        .glass(in: RoundedRectangle(cornerRadius: isExpanded ? 16 : 14, style: .continuous),
+                               emphasized: isExpanded)
+
+                    Group {
+                        if isExpanded {
+                            expandedContent
+                        } else {
+                            compactContent
                         }
-                        Spacer(minLength: 10)
-                        Image(systemName: "slider.horizontal.3")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.yellow)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .padding(isExpanded ? 12 : 9)
+                }
+                .frame(width: isExpanded ? 264 : 132,
+                       height: isExpanded ? 140 : 64,
+                       alignment: .topLeading)
+                .clipShape(RoundedRectangle(cornerRadius: isExpanded ? 16 : 14, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: isExpanded ? 16 : 14, style: .continuous))
+                .onTapGesture { isExpanded ? closeCard() : openCard() }
+                .animation(.interpolatingSpring(stiffness: 300, damping: 25), value: isExpanded)
+            }
+        }
+        .frame(width: isCollapsed ? 132 : (isExpanded ? 264 : 132),
+               height: isCollapsed ? 64 : (isExpanded ? 140 : 64),
+               alignment: .leading)
+        // While visible, the compact widget physically follows the thumb.
+        // Release springs it back to this one fixed home unless the leftward
+        // hide threshold was crossed.
+        .offset(x: !isCollapsed && !isExpanded ? dragOffset.width : 0,
+                y: !isCollapsed && !isExpanded ? dragOffset.height : 0)
+        .scaleEffect(x: isFoldingIntoCircle ? 0.30 : 1,
+                     y: isFoldingIntoCircle ? 0.62 : 1,
+                     anchor: .leading)
+        .overlay(alignment: .leading) {
+            if isFoldingIntoCircle {
+                Circle()
+                    .fill(.black)
+                    .frame(width: 40, height: 40)
+                    .transition(.scale(scale: 0.05))
+            }
+        }
+        .offset(x: !isCollapsed && !isExpanded ? holdNudge : 0)
+        .contentShape(Rectangle())
+        .simultaneousGesture(DragGesture(minimumDistance: 3)
+            .onChanged { gesture in
+                guard !isCollapsed, !isExpanded else { return }
+                var transaction = Transaction()
+                transaction.animation = nil
+                withTransaction(transaction) { dragOffset = gesture.translation }
+            }
+            .onEnded { gesture in
+                guard !isCollapsed, !isExpanded else { return }
+                if gesture.translation.width < -hideThreshold,
+                   abs(gesture.translation.width) > abs(gesture.translation.height) {
+                    foldIntoCircle()
+                } else {
+                    withAnimation(.interpolatingSpring(stiffness: 300, damping: 24)) {
+                        dragOffset = .zero
                     }
                 }
-            }
-            .foregroundStyle(InCamTheme.ivory)
-            .padding(isExpanded ? 16 : 12)
-            .frame(width: isExpanded ? 420 : 266, alignment: .leading)
-            .glass(in: RoundedRectangle(cornerRadius: 18, style: .continuous), emphasized: isExpanded)
-        }
-        .buttonStyle(.plain)
-        .disabled(camera.isRecording)
-        .opacity(camera.isRecording ? 0.5 : 1)
+            })
+        .onLongPressGesture(minimumDuration: 0.35, maximumDistance: .greatestFiniteMagnitude,
+                            pressing: updateHoldCue, perform: {})
         .accessibilityLabel("Capture format and storage")
         .accessibilityValue("\(camera.videoResolution.rawValue), \(camera.frameRate) frames per second, \(camera.videoCodec.compactLabel)")
         .accessibilityHint("Tap to show supported capture choices")
         .accessibilityIdentifier("capture.monitoringCard")
     }
 
+    private func foldIntoCircle() {
+        guard !isFoldingIntoCircle else { return }
+        withAnimation(.interpolatingSpring(stiffness: 330, damping: 25)) {
+            isFoldingIntoCircle = true
+            dragOffset = CGSize(width: -84, height: 0)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+            isCollapsed = true
+            isFoldingIntoCircle = false
+            dragOffset = .zero
+        }
+    }
+
+    private func updateHoldCue(_ pressing: Bool) {
+        holdToken = UUID()
+        let token = holdToken
+        guard pressing else {
+            withAnimation(.interpolatingSpring(stiffness: 320, damping: 24)) {
+                holdNudge = 0
+            }
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            guard holdToken == token, !isCollapsed, !isExpanded else { return }
+            withAnimation(.easeInOut(duration: 0.16).repeatForever(autoreverses: true)) {
+                holdNudge = 7
+            }
+        }
+    }
+
+    private var compactContent: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Label("STORAGE LEFT", systemImage: "internaldrive")
+                .font(.system(size: 7, weight: .semibold, design: .rounded))
+                .foregroundStyle(InCamTheme.ivory.opacity(0.66))
+            Text(freeStorageText)
+                .font(.system(size: 15, weight: .bold, design: .rounded))
+                .monospacedDigit()
+            Text("TIME LEFT  \(estimatedTimeLeft)")
+                .font(.system(size: 7, weight: .medium, design: .rounded))
+                .foregroundStyle(InCamTheme.ivory.opacity(0.62))
+                .lineLimit(1)
+        }
+        .foregroundStyle(InCamTheme.ivory)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+    }
+
+    private var expandedContent: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            expandedHeader
+            Divider().overlay(InCamTheme.ivory.opacity(0.16))
+            HStack(spacing: 7) {
+                formatChoice(camera.videoResolution.compactLabel, action: cycleResolution)
+                formatChoice("\(camera.frameRate) FPS", action: cycleFrameRate)
+                formatChoice(camera.videoCodec.compactLabel, action: cycleCodec)
+                formatChoice(camera.logModeEnabled ? "LOG" : "SDR", action: toggleColorSpace)
+            }
+        }
+        .foregroundStyle(InCamTheme.ivory)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     private var expandedHeader: some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack {
-                Text(freeStorageText)
+                Text(estimatedTimeLeft)
                     .font(.system(size: 24, weight: .bold, design: .rounded))
                 Spacer()
                 Label("iPhone", systemImage: "iphone")
@@ -2316,64 +2698,73 @@ private struct CaptureInfoCard: View {
             }
             GeometryReader { proxy in
                 Capsule().fill(InCamTheme.ivory.opacity(0.18))
-                    .overlay(alignment: .leading) { Capsule().fill(.yellow).frame(width: proxy.size.width * 0.72) }
+                    .overlay(alignment: .leading) { Capsule().fill(.yellow).frame(width: proxy.size.width * usedStorageFraction) }
             }
             .frame(height: 5)
+            Text("\(freeStorageText) free · \(camera.videoResolution.compactLabel) \(camera.frameRate) FPS · \(camera.videoCodec.compactLabel)")
+                .font(.system(size: 9, weight: .medium, design: .rounded))
+                .foregroundStyle(InCamTheme.ivory.opacity(0.62))
         }
     }
 
-    private func optionRow(title: String, values: [String], selected: String, choose: @escaping (String) -> Void) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 18) {
-            Text(title).font(.system(size: 8, weight: .medium)).foregroundStyle(InCamTheme.ivory.opacity(0.56)).frame(width: 68, alignment: .leading)
-            ForEach(values, id: \.self) { value in
-                Text(value)
-                    .font(.system(size: 12, weight: value == selected ? .bold : .regular, design: .rounded))
-                    .foregroundStyle(value == selected ? .yellow : InCamTheme.ivory)
-                    .onTapGesture { choose(value) }
-            }
-            Spacer(minLength: 0)
+    private func formatChoice(_ value: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(value)
+                .font(.system(size: 9, weight: .bold, design: .rounded))
+                .foregroundStyle(.yellow)
+                .lineLimit(1)
+                .minimumScaleFactor(0.65)
+                .frame(maxWidth: .infinity, minHeight: 30)
+                .background(.black.opacity(0.20), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
         }
+        .buttonStyle(.plain)
+        .disabled(camera.isRecording)
+        .opacity(camera.isRecording ? 0.45 : 1)
+    }
+
+    private func openCard() {
+        onOpen()
+        withAnimation(.interpolatingSpring(stiffness: 280, damping: 22)) { isExpanded = true }
+    }
+
+    private func closeCard() {
+        withAnimation(.interpolatingSpring(stiffness: 300, damping: 25)) { isExpanded = false }
+    }
+
+    private func reveal() {
+        withAnimation(.spring(response: 0.22, dampingFraction: 0.84)) { isCollapsed = false }
+    }
+
+    private func cycleResolution() {
+        let choices = camera.availableVideoResolutions
+        guard let index = choices.firstIndex(of: camera.videoResolution), !choices.isEmpty else { return }
+        camera.setVideoResolution(choices[(index + 1) % choices.count])
+    }
+
+    private func cycleFrameRate() {
+        let choices = camera.capabilities.frameRates.filter { [24, 25, 30, 60].contains($0) }
+        guard let index = choices.firstIndex(of: camera.frameRate), !choices.isEmpty else { return }
+        camera.setFrameRate(choices[(index + 1) % choices.count])
+    }
+
+    private func cycleCodec() {
+        let choices = camera.availableVideoCodecs
+        guard let index = choices.firstIndex(of: camera.videoCodec), !choices.isEmpty else { return }
+        camera.setVideoCodec(choices[(index + 1) % choices.count])
+    }
+
+    private func toggleColorSpace() {
+        camera.setLogModeEnabled(!camera.logModeEnabled)
     }
 }
 
 /// The user chooses which one concise status is shown in the former format
 /// tile. This preference survives relaunches without pretending that a time
 /// estimate is accurate before a real active-format bitrate is available.
-private enum CaptureStatusDisplay: String, CaseIterable, Identifiable {
-    case storage
-    case time
-
-    var id: String { rawValue }
-    var title: String {
-        switch self {
-        case .storage: return "Storage Left"
-        case .time: return "Time Left"
-        }
-    }
-    var symbol: String {
-        switch self {
-        case .storage: return "internaldrive"
-        case .time: return "clock"
-        }
-    }
-}
-
 private struct CaptureStatusTile: View {
     @EnvironmentObject private var camera: CameraController
-    @AppStorage("incam.monitor.status-display") private var selectedRaw = CaptureStatusDisplay.storage.rawValue
     @State private var freeStorageText = "—"
-    @State private var showsTapFeedback = false
-
-    private var display: CaptureStatusDisplay {
-        CaptureStatusDisplay(rawValue: selectedRaw) ?? .storage
-    }
-
-    private var displayedValue: String {
-        switch display {
-        case .storage: return freeStorageText
-        case .time: return estimatedTimeLeft
-        }
-    }
+    let onOpenDetails: () -> Void
 
     /// This is an estimate based on remaining device storage and the selected
     /// format. The actual duration is ultimately determined by the hardware
@@ -2404,28 +2795,35 @@ private struct CaptureStatusTile: View {
 
     var body: some View {
         Button {
-            selectedRaw = display == .storage ? CaptureStatusDisplay.time.rawValue : CaptureStatusDisplay.storage.rawValue
-            withAnimation(.easeOut(duration: 0.1)) { showsTapFeedback = true }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                withAnimation(.easeIn(duration: 0.15)) { showsTapFeedback = false }
-            }
+            onOpenDetails()
         } label: {
-            Text(displayedValue)
-            .font(.system(size: 10, weight: .bold, design: .rounded))
-            .monospacedDigit()
+            VStack(alignment: .leading, spacing: 2) {
+                Label("STORAGE LEFT", systemImage: "internaldrive")
+                    .font(.system(size: 7, weight: .semibold, design: .rounded))
+                    .foregroundStyle(InCamTheme.ivory.opacity(0.58))
+                Text(freeStorageText)
+                    .font(.system(size: 14, weight: .bold, design: .rounded))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                Text("TIME LEFT  \(estimatedTimeLeft)")
+                    .font(.system(size: 7, weight: .medium, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(InCamTheme.ivory.opacity(0.56))
+                    .lineLimit(1)
+            }
             .foregroundStyle(InCamTheme.ivory)
-            .lineLimit(1)
-            // Storage/time shares the Audio card's top edge. It is not
-            // vertically centered inside the 34-point Audio rectangle.
-            .frame(height: 34, alignment: .top)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 7)
+            .frame(width: 112, height: 52, alignment: .leading)
+            .glass(in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .opacity(showsTapFeedback ? 1 : 0.42)
+        .opacity(0.60)
         .task { freeStorageText = availableStorage() }
-        .accessibilityLabel(display.title)
-        .accessibilityValue(displayedValue)
-        .accessibilityHint("Tap to switch between storage left and estimated recording time")
+        .accessibilityLabel("Storage left")
+        .accessibilityValue("\(freeStorageText), estimated recording time \(estimatedTimeLeft)")
+        .accessibilityHint("Tap to open resolution, frame rate, and codec choices")
     }
 }
 
@@ -2559,15 +2957,19 @@ private struct CompactAudioInspector: View {
                     }
                 }
             }
-            // Keep the optional dBFS reference compact and on one trailing
-            // edge instead of rebuilding the vertical meter in this panel.
-            Text("0   −12   −24   −48 dBFS")
+            // Specific live L/R values and a real dBFS reference make the
+            // expanded widget useful without recreating the old tall meter.
+            Text(liveMeterReadout)
+                .font(.system(size: 8, weight: .semibold, design: .monospaced))
+                .foregroundStyle(InCamTheme.ivory.opacity(0.72))
+                .frame(maxWidth: .infinity, alignment: .trailing)
+            Text("−60  −48  −36  −24  −18  −12  −6  0 dBFS")
                 .font(.system(size: 7, weight: .medium, design: .monospaced))
                 .foregroundStyle(InCamTheme.ivory.opacity(0.48))
                 .frame(maxWidth: .infinity, alignment: .trailing)
         }
-        .padding(8)
-        .frame(width: 178, alignment: .leading)
+        .padding(10)
+        .frame(width: 244, alignment: .leading)
         .modifier(AudioInspectorBackground(isVisible: usesOwnBackground))
     }
 
@@ -2577,6 +2979,12 @@ private struct CompactAudioInspector: View {
 
     private var outputName: String {
         camera.audioOutputMode == .system ? "None" : "Speaker"
+    }
+
+    private var liveMeterReadout: String {
+        let left = camera.audioLevels.indices.contains(0) ? String(format: "%.0f", camera.audioLevels[0]) : "—"
+        let right = camera.audioLevels.indices.contains(1) ? String(format: "%.0f", camera.audioLevels[1]) : "—"
+        return "L \(left)   R \(right) dBFS"
     }
 
     private var channelModeSelector: some View {
@@ -2640,54 +3048,204 @@ private struct AudioDecibelScale: View {
     }
 }
 
-/// Resting audio controls are intentionally small. A long press reveals
-/// routing and the full meter, avoiding a panel during ordinary framing.
+/// Resting audio controls are intentionally small. A tap expands their
+/// routing and channel controls upward, preserving the lower-left anchor.
 private struct AudioMeterLauncher: View {
+    @EnvironmentObject private var camera: CameraController
     let levels: [Float]
     let isExpanded: Bool
-    let onLongPress: () -> Void
+    @Binding var isCollapsed: Bool
+    /// Shares the edge pull exactly, so recall is a real unfolding card and
+    /// never a delayed reappearance after the gesture has ended.
+    let revealProgress: CGFloat
+    let onTap: () -> Void
+    // Match the compact Storage and Scope cards, so the lower-left rail reads
+    // as one intentional set of monitoring surfaces.
+    private let restingWidth: CGFloat = 132
+    private let inspectorWidth: CGFloat = 264
+    @State private var dragOffset: CGSize = .zero
+    @State private var isFoldingIntoCircle = false
+    @State private var holdNudge: CGFloat = 0
+    @State private var holdToken = UUID()
 
     var body: some View {
-        ZStack(alignment: .topLeading) {
-            if isExpanded {
-                // This card intentionally overflows below its fixed 34-point
-                // layout slot. The rest of the left tool rail stays still.
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(InCamTheme.graphite.opacity(0.90))
-                    .frame(width: 178, height: 154)
-                    .glass(in: RoundedRectangle(cornerRadius: 10, style: .continuous), emphasized: true)
-                    .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
-            }
-
-            AudioLevelMeters(levels: levels, height: 20, showsChannelLabels: true,
-                             orientation: .horizontal, showsTrackBackground: true,
-                             trackOpacity: 0.38, usesNeutralMeterColor: true)
-                .frame(width: 162)
-                .frame(width: 178, height: 34)
-            if isExpanded {
-                CompactAudioInspector(onClose: onLongPress, usesOwnBackground: false)
-                    .offset(y: 34)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
+        Group {
+            if isCollapsed {
+                ZStack(alignment: .leading) {
+                    compactAudioSurface
+                        .offset(x: -restingWidth * (1 - revealProgress))
+                    MonitoringEdgeHandle()
+                        .offset(x: -30)
+                        .opacity(revealProgress > 0.02 ? 0 : 1)
+                }
+                .frame(width: restingWidth, height: 40, alignment: .leading)
+                .clipped()
+            } else {
+                audioCard
             }
         }
-        // Its allocation remains the slim meter. Expanding is an overlay,
-        // not a relayout operation that shifts every control below it.
-        .frame(width: 178, height: 34, alignment: .topLeading)
-        .glass(in: RoundedRectangle(cornerRadius: 10, style: .continuous), emphasized: true)
-        .zIndex(isExpanded ? 20 : 0)
-        .opacity(isExpanded ? 1 : 0.42)
-        .animation(.spring(response: 0.32, dampingFraction: 0.82), value: isExpanded)
-            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .onLongPressGesture(minimumDuration: 0.35) {
-                let feedback = UIImpactFeedbackGenerator(style: .medium)
-                feedback.prepare()
-                feedback.impactOccurred()
-                onLongPress()
+        .offset(x: !isCollapsed && !isExpanded ? dragOffset.width : 0,
+                y: !isCollapsed && !isExpanded ? dragOffset.height : 0)
+        .scaleEffect(x: isFoldingIntoCircle ? 0.30 : 1,
+                     y: isFoldingIntoCircle ? 1 : 1,
+                     anchor: .leading)
+        .overlay(alignment: .leading) {
+            if isFoldingIntoCircle {
+                Circle().fill(.black).frame(width: 40, height: 40)
+                    .transition(.scale(scale: 0.05))
             }
-            .accessibilityLabel("Audio input and meters")
-            .accessibilityHint("Touch and hold to open input, output, and channel settings below this meter")
-            .accessibilityIdentifier("camera.audio")
-            .accessibilityAction(named: "Open audio controls", onLongPress)
+        }
+        .offset(x: !isCollapsed && !isExpanded ? holdNudge : 0)
+        .contentShape(Rectangle())
+        .simultaneousGesture(DragGesture(minimumDistance: 3)
+            .onChanged { gesture in
+                guard !isCollapsed, !isExpanded else { return }
+                var transaction = Transaction()
+                transaction.animation = nil
+                withTransaction(transaction) { dragOffset = gesture.translation }
+            }
+            .onEnded { gesture in
+                guard abs(gesture.translation.width) > abs(gesture.translation.height) else {
+                    snapBack()
+                    return
+                }
+                if isCollapsed, gesture.translation.width > 6 {
+                    reveal()
+                } else if !isCollapsed, gesture.translation.width < -14 {
+                    foldIntoCircle()
+                } else {
+                    snapBack()
+                }
+            })
+        .onLongPressGesture(minimumDuration: 0.35, maximumDistance: .greatestFiniteMagnitude,
+                            pressing: updateHoldCue, perform: {})
+        .accessibilityLabel("Audio input and meters")
+        .accessibilityHint("Tap to open input, output, and channel settings. Swipe left to hide")
+        .accessibilityIdentifier("camera.audio")
+        .accessibilityAction(named: "Open audio controls", onTap)
+    }
+
+    private var audioCard: some View {
+        ZStack(alignment: .bottomLeading) {
+            // One persistent surface—not two cards inserted and removed by
+            // SwiftUI. Its bottom stays on the meter baseline while its
+            // geometry springs between compact and inspector sizes.
+            ZStack(alignment: .topLeading) {
+                RoundedRectangle(cornerRadius: isExpanded ? 16 : 14, style: .continuous)
+                    .fill(InCamTheme.graphite.opacity(isExpanded ? 0.90 : 0.86))
+                    .glass(in: RoundedRectangle(cornerRadius: isExpanded ? 16 : 14, style: .continuous), emphasized: true)
+
+                if isExpanded {
+                    // This content is revealed by the same growing card and
+                    // clipped to it—there is no opacity fade or second panel.
+                    VStack(alignment: .leading, spacing: 7) {
+                        HStack(spacing: 6) {
+                            Label("AUDIO", systemImage: "waveform")
+                                .font(.system(size: 10, weight: .bold, design: .rounded))
+                                .foregroundStyle(InCamTheme.ivory)
+                            Spacer()
+                            Text(camera.audioChannelMode == .mono ? "MONO" : "STEREO")
+                                .font(.system(size: 8, weight: .bold, design: .rounded))
+                                .foregroundStyle(.yellow)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(.black.opacity(0.20), in: Capsule())
+                        }
+                        Divider().overlay(InCamTheme.ivory.opacity(0.14))
+                        CompactAudioInspector(onClose: onTap, usesOwnBackground: false)
+                        Divider().overlay(InCamTheme.ivory.opacity(0.14))
+                        AudioLevelMeters(levels: levels, height: 18, showsChannelLabels: true,
+                                         orientation: .horizontal, showsTrackBackground: true,
+                                         trackOpacity: 0.38, usesNeutralMeterColor: true)
+                            .frame(width: inspectorWidth - 20, height: 24)
+                    }
+                    .padding(10)
+                } else {
+                    compactAudioMeters
+                }
+            }
+            .frame(width: isExpanded ? inspectorWidth : restingWidth,
+                   height: isExpanded ? 212 : 40,
+                   alignment: .topLeading)
+            .clipShape(RoundedRectangle(cornerRadius: isExpanded ? 16 : 14, style: .continuous))
+            .animation(.interpolatingSpring(stiffness: 300, damping: 25), value: isExpanded)
+            // Bottom alignment here, rather than an additional y-offset,
+            // makes the inspector grow up from the compact meter.
+        }
+        // The expanded inspector owns its real layout height. That lets the
+        // left rail reflow the Scope above it instead of painting Audio over
+        // another widget.
+        .frame(width: isExpanded ? inspectorWidth : restingWidth,
+               height: isExpanded ? 212 : 40,
+               alignment: .bottomLeading)
+        .zIndex(isExpanded ? 20 : 0)
+        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .onTapGesture { expandAudio() }
+        .animation(.interpolatingSpring(stiffness: 300, damping: 25), value: isExpanded)
+    }
+
+    private var compactAudioSurface: some View {
+        RoundedRectangle(cornerRadius: 14, style: .continuous)
+            .fill(InCamTheme.graphite.opacity(0.86))
+            .glass(in: RoundedRectangle(cornerRadius: 14, style: .continuous), emphasized: true)
+            .overlay { compactAudioMeters }
+            .frame(width: restingWidth, height: 40)
+    }
+
+    private var compactAudioMeters: some View {
+        AudioLevelMeters(levels: levels, height: 20, showsChannelLabels: true,
+                         orientation: .horizontal, showsTrackBackground: true,
+                         trackOpacity: 0.38, usesNeutralMeterColor: true)
+            .frame(width: restingWidth - 16)
+            .frame(width: restingWidth, height: 40)
+    }
+
+    private func expandAudio() {
+        // `onTap` toggles the parent binding. Limit every compact-card
+        // gesture to opening so a double tap/hold cannot immediately close it.
+        guard !isExpanded else { return }
+        let feedback = UIImpactFeedbackGenerator(style: .medium)
+        feedback.prepare()
+        feedback.impactOccurred()
+        onTap()
+    }
+
+    private func reveal() {
+        withAnimation(.spring(response: 0.22, dampingFraction: 0.84)) { isCollapsed = false }
+    }
+
+    private func snapBack() {
+        withAnimation(.interpolatingSpring(stiffness: 300, damping: 24)) {
+            dragOffset = .zero
+        }
+    }
+
+    private func foldIntoCircle() {
+        guard !isFoldingIntoCircle else { return }
+        withAnimation(.interpolatingSpring(stiffness: 330, damping: 25)) {
+            isFoldingIntoCircle = true
+            dragOffset = CGSize(width: -84, height: 0)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+            isCollapsed = true
+            isFoldingIntoCircle = false
+            dragOffset = .zero
+        }
+    }
+
+    private func updateHoldCue(_ pressing: Bool) {
+        holdToken = UUID()
+        let token = holdToken
+        guard pressing else {
+            withAnimation(.interpolatingSpring(stiffness: 320, damping: 24)) { holdNudge = 0 }
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            guard holdToken == token, !isCollapsed, !isExpanded else { return }
+            withAnimation(.easeInOut(duration: 0.16).repeatForever(autoreverses: true)) {
+                holdNudge = 7
+            }
+        }
     }
 }
 
@@ -2705,6 +3263,17 @@ private struct AudioInspectorBackground: ViewModifier {
     }
 }
 
+/// An intentionally invisible layout anchor for a hidden monitor. Retrieval
+/// is handled by the large black-bezel gesture surface and its bulge, so this
+/// cannot become a difficult, outlined side tab again.
+private struct MonitoringEdgeHandle: View {
+    var body: some View {
+        Color.clear
+            .frame(width: 18, height: 52)
+            .accessibilityHidden(true)
+    }
+}
+
 /// Scope display and selection live below the capture-format control. This is
 /// a real, visible monitor rectangle rather than a tiny status icon. Its graph
 /// is drawn from `sceneScopeSamples`, which the controller clears when Off;
@@ -2716,104 +3285,196 @@ private struct SceneScopeTool: View {
     let blueSamples: [Float]
     @Binding var isExpanded: Bool
     @Binding var isCollapsed: Bool
+    /// The compact scope follows the same direct right-pull as the bezel.
+    let revealProgress: CGFloat
     @Binding var isFocused: Bool
-    /// `true` means the tap began on the folded circular launcher.
+    /// Opens the detail monitor from its visible compact rectangle.
     let onTap: (Bool) -> Void
+    /// Restores a folded monitor to its compact rectangle first, so opening a
+    /// hidden monitor does not accidentally jump straight to its detail view.
+    let onRestore: () -> Void
+    /// An expanded monitor pages directly between Histogram and Waveform.
+    let onSwipe: () -> Void
     /// The global location is passed to the picker so its selected row can be
     /// presented directly beneath the thumb that opened it.
     let onLongPress: (CGPoint) -> Void
-    @State private var lastTouchLocation: CGPoint?
+    @State private var dragOffset: CGSize = .zero
+    @State private var isFoldingIntoCircle = false
+    @State private var holdNudge: CGFloat = 0
+    @State private var holdToken = UUID()
 
-    private var scopeWidth: CGFloat { isCollapsed ? 48 : (isExpanded ? 360 : 240) }
-    private var scopeHeight: CGFloat { isCollapsed ? 48 : (isExpanded ? 168 : 112) }
+    // The compact monitor intentionally shares Storage's footprint. Its
+    // detailed state grows over the HUD rather than changing the rail layout.
+    private var scopeWidth: CGFloat { isExpanded ? 264 : 132 }
+    private var scopeHeight: CGFloat { isExpanded ? 160 : 60 }
 
     var body: some View {
         Group {
             if isCollapsed {
-                // The folded state is intentionally a true circle, not a
-                // small rounded rectangle, so it reads as a launcher.
-                Circle()
-                    .fill(InCamTheme.graphite.opacity(0.92))
-                    .overlay {
-                        Image(systemName: mode == .waveform ? "waveform.path.ecg" : "chart.bar.xaxis")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(mode == .off ? InCamTheme.ivory.opacity(0.58) : .yellow)
-                    }
-                    .overlay(Circle().stroke(.white.opacity(0.18), lineWidth: 1))
+                // A folded scope is recalled exclusively through its visible
+                // chart ball. Leaving a clear layout placeholder here avoids
+                // a hidden scope surface competing for that ball's touch.
+                Color.clear.frame(width: 132, height: 60)
             } else {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 17, style: .continuous)
-                        .fill(InCamTheme.graphite.opacity(0.86))
-                    scopeGraphic
-                    VStack(spacing: 0) {
-                        HStack(spacing: 4) {
-                            Text(mode.label)
-                                .font(.system(size: isExpanded ? 12 : 9, weight: .medium, design: .rounded))
-                            Spacer(minLength: 0)
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: isExpanded ? 11 : 8, weight: .semibold))
-                        }
-                        .padding(.horizontal, isExpanded ? 16 : 10)
-                        .padding(.top, isExpanded ? 13 : 8)
-                        Spacer(minLength: 0)
-                        if mode == .off {
-                            Text("HOLD TO SELECT")
-                                .font(.system(size: isExpanded ? 10 : 7, weight: .bold, design: .rounded))
-                                .foregroundStyle(InCamTheme.ivory.opacity(0.46))
-                                .padding(.bottom, isExpanded ? 16 : 8)
-                        }
-                    }
-                    .foregroundStyle(mode == .off ? InCamTheme.ivory.opacity(0.54) : .yellow)
+                Button(action: openScope) {
+                    scopeSurface
                 }
-                .glass(in: RoundedRectangle(cornerRadius: 17, style: .continuous), emphasized: mode != .off)
+                .buttonStyle(.plain)
             }
         }
-        // One tap grows toward the rail's bottom-right because the parent
-        // keeps the rail's leading/top anchors fixed. The size is 150%.
+        // A normal tap opens the detailed monitor. Its expanded state pages
+        // between Histogram and Waveform with a short horizontal swipe.
         .frame(width: scopeWidth, height: scopeHeight)
-        // The compact visual is circular; a rectangular hit target keeps the
-        // small launcher reliably tappable without changing its appearance.
+        .offset(x: !isCollapsed && !isExpanded ? dragOffset.width : 0,
+                y: !isCollapsed && !isExpanded ? dragOffset.height : 0)
+        .scaleEffect(x: isFoldingIntoCircle ? 0.30 : 1,
+                     y: isFoldingIntoCircle ? 0.67 : 1,
+                     anchor: .leading)
+        .overlay(alignment: .leading) {
+            if isFoldingIntoCircle {
+                Circle().fill(.black).frame(width: 40, height: 40)
+                    .transition(.scale(scale: 0.05))
+            }
+        }
+        .offset(x: !isCollapsed && !isExpanded ? holdNudge : 0)
         .contentShape(Rectangle())
         // A quiet monitor stays visible without competing with active
         // controls; tapping it restores full opacity immediately.
         .opacity(isFocused ? 1 : 0.42)
         .animation(.easeOut(duration: 0.12), value: isFocused)
-        .simultaneousGesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
-            .onChanged { value in lastTouchLocation = value.location })
-        .simultaneousGesture(DragGesture(minimumDistance: 18)
-            .onEnded { value in
-                // A deliberate right-to-left swipe folds the monitor. The
-                // compact circle remains at the same rail origin and can be
-                // tapped to return to the rectangular compact monitor.
-                guard (value.startLocation.x >= scopeWidth * 0.6 || value.startLocation.y <= 28),
-                      value.translation.width < -54,
-                      abs(value.translation.width) > abs(value.translation.height) else { return }
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
-                    isExpanded = false
-                    isCollapsed = true
-                    isFocused = false
-                }
-            })
-        .gesture(TapGesture().onEnded {
-            let restoringFromCircle = isCollapsed
-            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
-                isCollapsed = false
-                isExpanded = false
+        .animation(.interpolatingSpring(stiffness: 280, damping: 22), value: isExpanded)
+        .simultaneousGesture(DragGesture(minimumDistance: 4)
+            .onChanged { value in
+                guard !isCollapsed, !isExpanded else { return }
+                var transaction = Transaction()
+                transaction.animation = nil
+                withTransaction(transaction) { dragOffset = value.translation }
             }
-            onTap(restoringFromCircle)
-        })
-        .onLongPressGesture(minimumDuration: 0.35) {
-            // Accessibility and synthesized taps may not supply a drag
-            // location; using the scope's midpoint is a stable fallback.
-            if !isCollapsed {
-                isFocused = true
-                onLongPress(lastTouchLocation ?? CGPoint(x: 0, y: 0))
+            .onEnded { value in
+                guard abs(value.translation.width) > abs(value.translation.height) else {
+                    snapBack()
+                    return
+                }
+                if isCollapsed, value.translation.width > 8 {
+                    onRestore()
+                    return
+                }
+                if isExpanded, abs(value.translation.width) > 14 {
+                    onSwipe()
+                    return
+                }
+                // A deliberate right-to-left swipe folds the monitor into its
+                // edge tab. Tapping or dragging the tab right restores it.
+                guard !isCollapsed,
+                      (value.startLocation.x >= scopeWidth * 0.6 || value.startLocation.y <= 28),
+                      value.translation.width < -24 else {
+                    snapBack()
+                    return
+                }
+                foldIntoCircle()
+            })
+        .onChange(of: isCollapsed) { _, collapsed in
+            guard !collapsed else { return }
+            withAnimation(.interpolatingSpring(stiffness: 300, damping: 24)) {
+                dragOffset = .zero
             }
         }
+        .onLongPressGesture(minimumDuration: 0.35, maximumDistance: .greatestFiniteMagnitude,
+                            pressing: updateHoldCue, perform: {})
         .accessibilityLabel("Image scope")
         .accessibilityValue(mode.label)
-        .accessibilityHint("Touch and hold to select waveform, histogram, or off")
+        .accessibilityHint(isExpanded
+            ? "Swipe left or right to change between Histogram and Waveform"
+            : "Tap for the detailed monitor")
         .accessibilityIdentifier("sceneScope.choose")
+    }
+
+    private func openScope() {
+        // The ball restores compact first. From here, one deliberate tap is
+        // the only path into the detailed Histogram/Waveform card.
+        guard !isCollapsed, !isExpanded else { return }
+        onTap(false)
+    }
+
+    private func snapBack() {
+        withAnimation(.interpolatingSpring(stiffness: 300, damping: 24)) {
+            dragOffset = .zero
+        }
+    }
+
+    private func foldIntoCircle() {
+        guard !isFoldingIntoCircle else { return }
+        withAnimation(.interpolatingSpring(stiffness: 330, damping: 25)) {
+            isFoldingIntoCircle = true
+            dragOffset = CGSize(width: -84, height: 0)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+            isExpanded = false
+            isCollapsed = true
+            isFocused = false
+            isFoldingIntoCircle = false
+            dragOffset = .zero
+        }
+    }
+
+    private func updateHoldCue(_ pressing: Bool) {
+        holdToken = UUID()
+        let token = holdToken
+        guard pressing else {
+            withAnimation(.interpolatingSpring(stiffness: 320, damping: 24)) { holdNudge = 0 }
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            guard holdToken == token, !isCollapsed, !isExpanded else { return }
+            withAnimation(.easeInOut(duration: 0.16).repeatForever(autoreverses: true)) {
+                holdNudge = 7
+            }
+        }
+    }
+
+    private var scopeSurface: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 17, style: .continuous)
+                .fill(InCamTheme.graphite.opacity(0.86))
+            scopeGraphic
+            VStack(spacing: 0) {
+                HStack(spacing: 4) {
+                    Text(mode.label)
+                        .font(.system(size: isExpanded ? 12 : 9, weight: .medium, design: .rounded))
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: isExpanded ? 11 : 8, weight: .semibold))
+                }
+                .padding(.horizontal, isExpanded ? 16 : 10)
+                .padding(.top, isExpanded ? 13 : 8)
+                Spacer(minLength: 0)
+                if isExpanded {
+                    scopePager
+                        .padding(.bottom, 10)
+                } else if mode == .off {
+                    Text("HOLD TO SELECT")
+                        .font(.system(size: 7, weight: .bold, design: .rounded))
+                        .foregroundStyle(InCamTheme.ivory.opacity(0.46))
+                        .padding(.bottom, 8)
+                }
+            }
+            .foregroundStyle(mode == .off ? InCamTheme.ivory.opacity(0.54) : .yellow)
+        }
+        .glass(in: RoundedRectangle(cornerRadius: 17, style: .continuous), emphasized: mode != .off)
+    }
+
+    private var scopePager: some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(mode == .histogram ? InCamTheme.ivory : InCamTheme.ivory.opacity(0.30))
+                .frame(width: 5, height: 5)
+            Circle()
+                .fill(mode == .waveform ? InCamTheme.ivory : InCamTheme.ivory.opacity(0.30))
+                .frame(width: 5, height: 5)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Scope page")
+        .accessibilityValue(mode == .waveform ? "Waveform, page 2 of 2" : "Histogram, page 1 of 2")
     }
 
     @ViewBuilder private var scopeGraphic: some View {
@@ -2837,9 +3498,17 @@ private struct SceneScopeTool: View {
             }
             guard mode != .off, !redSamples.isEmpty else { return }
             if mode == .histogram {
-                drawHistogram(redSamples, color: .red, in: graph, context: &context)
-                drawHistogram(greenSamples, color: .green, in: graph, context: &context)
-                drawHistogram(blueSamples, color: .blue, in: graph, context: &context)
+                let bandHeight = graph.height / 3
+                let channels: [([Float], Color)] = [
+                    (redSamples, .red), (greenSamples, .green), (blueSamples, .blue)
+                ]
+                for (index, channel) in channels.enumerated() {
+                    let band = CGRect(x: graph.minX,
+                                      y: graph.minY + CGFloat(index) * bandHeight,
+                                      width: graph.width,
+                                      height: max(1, bandHeight - 2))
+                    drawHistogram(channel.0, color: channel.1, in: band, context: &context)
+                }
             } else {
                 // A waveform is displayed as an RGB parade: each real channel
                 // owns a third of the rectangle, matching video-monitor UI.
@@ -2859,6 +3528,10 @@ private struct SceneScopeTool: View {
             let y = graph.maxY - graph.height * CGFloat(sample)
             index == 0 ? path.move(to: CGPoint(x: x, y: y)) : path.addLine(to: CGPoint(x: x, y: y))
         }
+        path.addLine(to: CGPoint(x: graph.maxX, y: graph.maxY))
+        path.addLine(to: CGPoint(x: graph.minX, y: graph.maxY))
+        path.closeSubpath()
+        context.fill(path, with: .color(color.opacity(isExpanded ? 0.22 : 0.16)))
         context.stroke(path, with: .color(color.opacity(0.9)), lineWidth: isExpanded ? 1.25 : 0.8)
     }
 
@@ -2917,14 +3590,15 @@ private struct SceneScopeChoiceColumn: View {
     }
 }
 
-/// Opens the saved-profile tray without changing camera capture rendering.
-/// Holding it opens the independent reference-image Color workspace.
+/// The mousepad color control cycles lightweight preview looks on tap.
+/// Holding it opens the full Camera Colors workspace.
 private struct ColorWorkspaceLauncher: View {
     let diameter: CGFloat
-    let isExpanded: Bool
+    let activeLookName: String?
     let onTap: () -> Void
     let onOpenWorkspace: () -> Void
     @State private var suppressTap = false
+    @State private var isHolding = false
 
     var body: some View {
         Button {
@@ -2934,21 +3608,48 @@ private struct ColorWorkspaceLauncher: View {
                 onTap()
             }
         } label: {
-            Circle()
-                .fill(AngularGradient(colors: [.red, .purple, .blue, .cyan, .green, .yellow, .red], center: .center))
-                .overlay(Circle().fill(.black).padding(diameter * 0.16))
-                .overlay(Circle().stroke(isExpanded ? .yellow : .white.opacity(0.78), lineWidth: isExpanded ? 2 : 1.25))
-                .padding(3)
-                .background(.black.opacity(0.34), in: Circle())
-                .frame(width: diameter, height: diameter)
+            ZStack {
+                Circle()
+                    .fill(AngularGradient(colors: [.red, .purple, .blue, .cyan, .green, .yellow, .red], center: .center))
+                Circle()
+                    .fill(.black)
+                    .padding(diameter * 0.17)
+                Circle()
+                    .stroke(isHolding ? .yellow : InCamTheme.ivory.opacity(0.64),
+                            lineWidth: isHolding ? 2 : 1)
+            }
+            .frame(width: diameter, height: diameter)
+            .shadow(color: .black.opacity(0.34), radius: 3, y: 1)
+            .scaleEffect(isHolding ? 1.14 : 1)
+            .overlay {
+                if isHolding {
+                    Circle()
+                        .stroke(.yellow.opacity(0.40), lineWidth: 2)
+                        .scaleEffect(1.28)
+                        .transition(.scale.combined(with: .opacity))
+                }
+            }
         }
         .buttonStyle(.plain)
-        .simultaneousGesture(LongPressGesture(minimumDuration: 0.45).onEnded { _ in
-            suppressTap = true
-            onOpenWorkspace()
-        })
+        .animation(.interpolatingSpring(stiffness: 320, damping: 22), value: isHolding)
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.45, maximumDistance: 90)
+                .onChanged { _ in
+                    withAnimation(.interpolatingSpring(stiffness: 320, damping: 22)) {
+                        isHolding = true
+                    }
+                }
+                .onEnded { _ in
+                    withAnimation(.interpolatingSpring(stiffness: 320, damping: 22)) {
+                        isHolding = false
+                    }
+                    suppressTap = true
+                    onOpenWorkspace()
+                }
+        )
         .accessibilityLabel("Color profiles")
-        .accessibilityHint("Tap to open the profile tray. Touch and hold to edit a reference image.")
+        .accessibilityValue(activeLookName ?? "Neutral")
+        .accessibilityHint("Tap to cycle preview looks. Touch and hold to open the Camera Colors editor.")
         .accessibilityIdentifier("cameraColors.workspaceLauncher")
     }
 }
@@ -2976,90 +3677,6 @@ private struct ColorProfileTray: View {
         .frame(height: 42)
         .glass(in: Capsule(), emphasized: true)
         .accessibilityIdentifier("cameraColors.profileTray")
-    }
-}
-
-/// A compact alternate-value column placed immediately to the right of the
-/// fixed Ratio or Grid button. It never uses a second selected style: exactly
-/// one current value is yellow and the remaining choices stay charcoal.
-private struct CompositionCyclingRow: View {
-    let ratio: CompositionRatio
-    let grid: GridMode
-    let levelEnabled: Bool
-    let cycleRatio: () -> Void
-    let cycleGrid: () -> Void
-    let toggleLevel: () -> Void
-
-    var body: some View {
-        HStack(spacing: 8) {
-            choiceButton(label: ratio.rawValue, title: "RATIO", action: cycleRatio)
-            choiceButton(label: grid.shortLabel, title: "GRID", action: cycleGrid)
-            choiceButton(label: levelEnabled ? "ON" : "OFF", title: "LEVEL", action: toggleLevel)
-        }
-    }
-
-    private func choiceButton(label: String, title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            VStack(spacing: 1) {
-                Text(label).font(.system(size: 10, weight: .semibold))
-                Text(title).font(.system(size: 6, weight: .medium))
-            }
-            .foregroundStyle(InCamTheme.ivory.opacity(0.72))
-            .frame(width: 64, height: 34)
-            .background(.black.opacity(0.30), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .glass(in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Cycle \(title.lowercased())")
-        .accessibilityValue(label)
-    }
-}
-
-/// Ratio and Grid deliberately open together: they are composition choices,
-/// and never imply that InCam crops or changes the recording file.
-private struct CompositionChoicesPanel: View {
-    let ratio: CompositionRatio
-    let grid: GridMode
-    let ratios: [CompositionRatio]
-    let ratioEnabled: Bool
-    let onRatio: (CompositionRatio) -> Void
-    let onGrid: (GridMode) -> Void
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 6) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("RATIO").font(.system(size: 7, weight: .bold)).foregroundStyle(InCamTheme.ivory.opacity(0.55))
-                ForEach(ratios) { choice in
-                    Button { onRatio(choice) } label: {
-                        Text(choice.rawValue).font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(choice == ratio ? .yellow : InCamTheme.ivory)
-                            .frame(width: 42, height: 22)
-                            .glass(in: RoundedRectangle(cornerRadius: 7), emphasized: choice == ratio)
-                    }.buttonStyle(.plain)
-                }
-            }
-            .opacity(ratioEnabled ? 1 : 0.45)
-            .disabled(!ratioEnabled)
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text("GRID").font(.system(size: 7, weight: .bold)).foregroundStyle(InCamTheme.ivory.opacity(0.55))
-                ForEach(GridMode.choices, id: \.rawValue) { choice in
-                    Button { onGrid(choice) } label: {
-                        HStack(spacing: 4) {
-                            GridChoiceIcon(mode: choice).frame(width: 10, height: 10)
-                            Text(choice.shortLabel).font(.system(size: 8, weight: .semibold))
-                        }
-                        .foregroundStyle(choice == grid ? .yellow : InCamTheme.ivory)
-                        .frame(width: 48, height: 22)
-                        .glass(in: RoundedRectangle(cornerRadius: 7), emphasized: choice == grid)
-                    }.buttonStyle(.plain)
-                }
-            }
-        }
-        .padding(7)
-        .glass(in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Ratio and grid choices")
     }
 }
 
@@ -3093,59 +3710,5 @@ private struct CaptureButton: View {
         .buttonStyle(PressScaleStyle())
         .accessibilityLabel(camera.mode == .photo ? "Take photo" : (camera.isRecording ? "Stop recording" : "Record"))
         .accessibilityIdentifier("camera.capture")
-    }
-}
-
-private struct AspectRatioRuler: View {
-    @Binding var selection: CompositionRatio
-    let isPortrait: Bool
-    @State private var startIndex: Int?
-
-    var body: some View {
-        VStack(spacing: 5) {
-            Text("FRAMING GUIDE")
-                .font(.system(size: 8, weight: .bold, design: .rounded))
-                .foregroundStyle(InCamTheme.ivory.opacity(0.5))
-            HStack(spacing: 0) {
-                ForEach(CompositionRatio.allCases) { ratio in
-                    Button { choose(ratio) } label: {
-                        VStack(spacing: 4) {
-                            Text(ratio.label(isPortrait: isPortrait))
-                                .font(.system(size: 11, weight: ratio == selection ? .bold : .medium,
-                                              design: .rounded))
-                            Capsule()
-                                .fill(ratio == selection ? InCamTheme.ivory : .white.opacity(0.25))
-                                .frame(width: ratio == selection ? 3 : 1,
-                                       height: ratio == selection ? 18 : 10)
-                        }
-                        .foregroundStyle(ratio == selection ? InCamTheme.ivory : InCamTheme.ivory.opacity(0.5))
-                        .frame(width: 54, height: 38)
-                    }
-                    .buttonStyle(PressScaleStyle())
-                }
-            }
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 4)
-                    .onChanged { gesture in
-                        if startIndex == nil {
-                            startIndex = CompositionRatio.allCases.firstIndex(of: selection) ?? 0
-                        }
-                        let delta = Int((-gesture.translation.width / 38).rounded())
-                        let index = min(CompositionRatio.allCases.count - 1,
-                                        max(0, (startIndex ?? 0) + delta))
-                        choose(CompositionRatio.allCases[index])
-                    }
-                    .onEnded { _ in startIndex = nil }
-            )
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 7)
-        .frame(width: 348)
-        .glass(in: RoundedRectangle(cornerRadius: 16), emphasized: true)
-    }
-
-    private func choose(_ ratio: CompositionRatio) {
-        withAnimation(.easeInOut(duration: 0.18)) { selection = ratio }
     }
 }

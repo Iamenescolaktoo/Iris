@@ -29,7 +29,9 @@ struct ShortcutArc: View {
     private var identity: ShortcutSide { side == .leading ? .leading : .trailing }
     private var open: Bool { openSide == identity }
     private var assignedActions: [(offset: Int, element: ShortcutAction)] {
-        Array(actions.prefix(4).enumerated()).filter { $0.element != .unassigned }
+        Array(actions.prefix(4).enumerated()).filter {
+            $0.element != .unassigned && ![.aspectRatio, .grid, .level].contains($0.element)
+        }
     }
 
     var body: some View {

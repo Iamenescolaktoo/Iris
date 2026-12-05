@@ -632,7 +632,6 @@ struct SettingsView: View {
     @AppStorage("incam.controls.layout") private var controlLayout = CameraControlLayout.floating
     @AppStorage("incam.capture.photoEnabled") private var photoEnabled = false
     @AppStorage("incam.settings.favorite.zoom") private var favoriteZoom = true
-    @AppStorage("incam.settings.favorite.composition") private var favoriteComposition = true
     @AppStorage("incam.settings.favorite.looks") private var favoriteLooks = true
     @AppStorage("incam.settings.favorite.screen") private var favoriteScreen = false
     @ObservedObject private var orientation = CameraOrientation.shared
@@ -785,12 +784,10 @@ struct SettingsView: View {
     @ViewBuilder private var favoritesSettings: some View {
         Section("Choose favorites") {
             Toggle("Zoom cap", isOn: $favoriteZoom)
-            Toggle("Composition", isOn: $favoriteComposition)
             Toggle("Camera Colors", isOn: $favoriteLooks)
             Toggle("Camera screen", isOn: $favoriteScreen)
         }
         if favoriteZoom { zoomSection }
-        if favoriteComposition { compositionSection }
         if favoriteLooks && AppFeatureAvailability.cameraColorsEditor {
             Section("Camera Colors") {
                 NavigationLink { CameraColorSourceView() } label: { settingsLabel("Camera Colors", "camera.filters") }
@@ -850,7 +847,6 @@ struct SettingsView: View {
         }
         screenSection
         zoomSection
-        compositionSection
     }
 
     @ViewBuilder private var photoSettings: some View {
@@ -997,27 +993,6 @@ struct SettingsView: View {
         }
     }
 
-    private var compositionSection: some View {
-        Section {
-            ForEach(CompositionRatio.catalog + preferences.ratioShortcuts.filter { !CompositionRatio.catalog.contains($0) }) { ratio in
-                let selected = preferences.ratioShortcuts.contains(ratio)
-                Button { preferences.toggleRatio(ratio) } label: {
-                    HStack {
-                        Image(systemName: selected ? "minus.circle.fill" : "plus.circle.fill").foregroundStyle(selected ? .red : .green)
-                        Text(ratio.rawValue).foregroundStyle(InCamTheme.ivory)
-                        Spacer()
-                        if selected { Text("Added").font(.caption).foregroundStyle(.secondary) }
-                    }
-                }
-                .accessibilityLabel("\(selected ? "Remove" : "Add") \(ratio.rawValue) ratio")
-            }
-        } header: {
-            Text("Ratios")
-        } footer: {
-            Text("InCam center-crops saved photos and completed video exports to the selected ratio. The ratio is frozen when recording starts, so changing the guide later cannot reshape an existing clip.")
-        }
-    }
-
     private func settingsRow(_ title: String, _ icon: String) -> some View {
         Button {} label: { settingsLabel(title, icon) }
             .foregroundStyle(InCamTheme.ivory)
@@ -1096,7 +1071,9 @@ private struct ShortcutSettingsView: View {
             ForEach(values.wrappedValue.indices, id: \.self) { index in
                 if editMode?.wrappedValue.isEditing == true {
                     Picker("Custom Button \(index + 1)", selection: values[index]) {
-                        ForEach(ShortcutAction.allCases) { action in
+                        ForEach(ShortcutAction.allCases.filter {
+                            ![.aspectRatio, .grid, .level].contains($0)
+                        }) { action in
                             Text(action.rawValue).tag(action)
                         }
                     }

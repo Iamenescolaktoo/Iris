@@ -175,6 +175,11 @@ final class CameraController: NSObject, ObservableObject {
     /// check this before touching AVFoundation so a dismissed screen cannot
     /// revive audio, metering, or a session in the background.
     private var startupGeneration = 0 // Capture queue only.
+    /// The preview layer reports first-frame readiness independently from
+    /// `session.isRunning`. A running session without a frame is not a usable
+    /// viewfinder, so one guarded restart is permitted per startup.
+    private var previewFrameSeen = false // Capture queue only.
+    private var previewRecoveryAttempted = false // Capture queue only.
     private var pressureThrottledPreview = false // Capture queue only.
     /// The auxiliary output is retained briefly after a scope/color/peaking
     /// tool closes. Reopening a tool during that interval avoids repeatedly
@@ -210,7 +215,11 @@ final class CameraController: NSObject, ObservableObject {
         shutterAngleMode = UserDefaults.standard.bool(forKey: "incam.shutter.angle-mode.v1")
         let savedAngle = UserDefaults.standard.double(forKey: "incam.manual.shutter.angle.v1")
         shutterAngleDegrees = CameraExposureDefaults.closestShutterAngle(savedAngle > 0 ? savedAngle : 180)
-        frontPreviewMirrored = UserDefaults.standard.bool(forKey: "incam.front-preview-mirrored.v1")
+        // A selfie preview should track the person naturally by default. Do
+        // not use `bool(forKey:)` here: an unset value silently becomes false
+        // and leaves a newly switched front view laterally reversed. An
+        // explicit Settings choice still takes precedence.
+        frontPreviewMirrored = UserDefaults.standard.object(forKey: "incam.front-preview-mirrored.v1") as? Bool ?? true
         audioChannelMode = AudioChannelMode(rawValue: UserDefaults.standard.string(forKey: "incam.audio.channel-mode.v1") ?? "") ?? .stereo
         audioOutputMode = AudioOutputMode(rawValue: UserDefaults.standard.string(forKey: "incam.auddio.output-mode.v1") ?? "") ?? .system
         recordingFolderName = Self.cleanedFolderName(UserDefaults.standard.string(forKey: "incam.media.folder.v1") ?? "ENES")
@@ -432,6 +441,7 @@ final class CameraController: NSObject, ObservableObject {
     /// not as a claim about sensor exposure latency.
     func previewLayerDidBeginDisplayingFrames() {
         performance.recordPreviewLayerReady()
+        queue.async { [weak self] in self?.previewFrameSeen = true }
     }
 
     /// Focus peaking is an MF-only preview aid. It sends newest frames straight
@@ -1200,8 +1210,8 @@ final class CameraController: NSObject, ObservableObject {
     }
 
     var exposureDialRange: ClosedRange<Double> {
-        // Keep the requested cinema-style −3...+3 EV window, while never
-        // claiming values that the current physical lens does not expose.
+        // Keep the requested −3...+3 EV AE-lock range, while never claiming
+        // values that the current physical lens does not expose.
         let lower = max(-3.0, ceil(Double(exposureBiasRange.lowerBound) * 10) / 10)
         let upper = min(3.0, floor(Double(exposureBiasRange.upperBound) * 10) / 10)
         return lower <= upper ? lower...upper : 0...0
@@ -1402,6 +1412,7 @@ final class CameraController: NSObject, ObservableObject {
                     // show video and then reconfigure itself.
                     self.updateSharedVideoDataOutput()
                     self.session.startRunning()
+                    self.armPreviewFrameWatchdog()
                 }
                 if self.deferredSetupCompleted {
                     self.activateAudioSession()
@@ -1459,6 +1470,7 @@ final class CameraController: NSObject, ObservableObject {
                     self.health = .ready
                 }
                 self.session.startRunning()
+                self.armPreviewFrameWatchdog()
                 self.scheduleDeferredCaptureSetup()
             } catch {
                 self.session.commitConfiguration()
@@ -1467,6 +1479,30 @@ final class CameraController: NSObject, ObservableObject {
                     self.health = .unavailable("Camera could not start. Try closing another app that is using it.")
                 }
             }
+        }
+    }
+
+    /// A valid `isRunning` state does not guarantee that a preview layer has
+    /// received a frame. If first-frame instrumentation has not fired after
+    /// startup, restart the already-configured session once. This is a narrow
+    /// recovery, not a recurring timer, so it cannot cause start/stop churn.
+    private func armPreviewFrameWatchdog() {
+        previewFrameSeen = false
+        previewRecoveryAttempted = false
+        let generation = startupGeneration
+        queue.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+            guard let self,
+                  self.shouldRun,
+                  self.sessionConfigured,
+                  self.startupGeneration == generation,
+                  !self.previewFrameSeen,
+                  !self.previewRecoveryAttempted else { return }
+            self.previewRecoveryAttempted = true
+            DispatchQueue.main.async {
+                self.health = .recovering("Camera preview did not start. Retrying once…")
+            }
+            if self.session.isRunning { self.session.stopRunning() }
+            self.session.startRunning()
         }
     }
 
@@ -1663,7 +1699,38 @@ final class CameraController: NSObject, ObservableObject {
         DispatchQueue.main.async {
             self.health = .recovering(reset ? "Camera service reset. Restoring the session…" : "Camera interrupted. Restoring the session…")
         }
-        resumeSessionIfNeeded(reason: reset ? "Camera service restored." : "Camera recovered.")
+        if reset {
+            rebuildSessionAfterMediaServicesReset()
+        } else {
+            resumeSessionIfNeeded(reason: "Camera recovered.")
+        }
+    }
+
+    /// `mediaServicesWereReset` invalidates AVFoundation's device graph. A
+    /// plain `startRunning()` can report success while the old input no longer
+    /// delivers frames, leaving a black viewfinder. Recreate that graph on the
+    /// capture queue, then follow the normal one-transaction startup path.
+    private func rebuildSessionAfterMediaServicesReset() {
+        queue.async { [weak self] in
+            guard let self, self.shouldRun else { return }
+            if self.movieOutput.isRecording { self.movieOutput.stopRecording() }
+            if self.session.isRunning { self.session.stopRunning() }
+            self.disableAnalysisDelivery()
+            self.session.beginConfiguration()
+            self.session.inputs.forEach { self.session.removeInput($0) }
+            self.session.outputs.forEach { self.session.removeOutput($0) }
+            self.session.commitConfiguration()
+            self.input = nil
+            self.sessionConfigured = false
+            self.deferredSetupCompleted = false
+            self.previewFrameSeen = false
+            self.previewRecoveryAttempted = false
+            DispatchQueue.main.async {
+                self.isConfigured = false
+                self.health = .recovering("Camera service reset. Rebuilding preview…")
+            }
+            self.configureIfNeeded()
+        }
     }
 
     // Restarts a configured session only when the viewfinder is still supposed to be running.
@@ -2046,7 +2113,11 @@ final class CameraController: NSObject, ObservableObject {
             // Filter at sensor cadence, but do not ask SwiftUI to redraw the
             // full camera screen sixty times per second. A 30 Hz indicator is
             // visually smooth and leaves headroom for touch and capture.
-            let alpha = 0.15
+            // The level should settle promptly as the user adjusts their
+            // framing, without publishing more SwiftUI updates. Raising the
+            // filter response here keeps the 30 Hz UI budget intact while
+            // reducing the visible lag of the moving dash.
+            let alpha = 0.28
             self.filteredLevelRollRadians = alpha * rawRollRadians
                 + (1 - alpha) * self.filteredLevelRollRadians
             var deviation = self.filteredLevelRollRadians
@@ -2058,9 +2129,11 @@ final class CameraController: NSObject, ObservableObject {
                 ? deviationDegrees <= 1.5
                 : deviationDegrees <= 1.0
             self.levelCenteredOnMotionQueue = leveled
-            let displayRadians = leveled
-                ? self.filteredLevelRollRadians - deviation
-                : self.filteredLevelRollRadians
+            // The overlay owns the portrait/landscape baseline. Publish only
+            // the signed angular deviation from the closest cardinal axis so
+            // the center mark is precisely horizontal in landscape and
+            // vertical in portrait, even after a physical device rotation.
+            let displayRadians = leveled ? 0 : deviation
             let now = Date()
             guard now.timeIntervalSince(self.lastLevelUIPublish) >= (1.0 / 30.0) else { return }
             self.lastLevelUIPublish = now

@@ -227,50 +227,6 @@ struct InCamSavedMedia: Codable, Identifiable, Equatable {
     let createdAt: Date
 }
 
-enum CompositionRatio: String, CaseIterable, Codable, Identifiable, Hashable {
-    case square = "1:1"
-    case fourThree = "4:3"
-    case threeTwo = "3:2"
-    case fiveFour = "5:4"
-    case sevenFive = "7:5"
-    case sixteenNine = "16:9"
-    case verticalVideo = "9:16"
-    case portraitPhoto = "4:5"
-    case cinemaFlat = "1.85:1"
-    case cinemaScope = "2.39:1"
-
-    static let catalog: [Self] = [.sixteenNine, .fourThree, .threeTwo, .square, .portraitPhoto, .verticalVideo, .cinemaFlat, .cinemaScope]
-
-    var id: String { rawValue }
-
-    func label(isPortrait: Bool) -> String {
-        guard isPortrait else { return rawValue }
-        switch self {
-        case .fourThree: return "3:4"
-        case .threeTwo: return "2:3"
-        case .fiveFour: return "4:5"
-        case .sevenFive: return "5:7"
-        case .sixteenNine: return "9:16"
-        default: return rawValue
-        }
-    }
-
-    var value: CGFloat {
-        switch self {
-        case .square: return 1
-        case .fourThree: return 4 / 3
-        case .threeTwo: return 3 / 2
-        case .fiveFour: return 5 / 4
-        case .sevenFive: return 7 / 5
-        case .sixteenNine: return 16 / 9
-        case .verticalVideo: return 9 / 16
-        case .portraitPhoto: return 4 / 5
-        case .cinemaFlat: return 1.85
-        case .cinemaScope: return 2.39
-        }
-    }
-}
-
 enum GridMode: String, CaseIterable, Codable, Hashable {
     case off
     case thirds
@@ -357,14 +313,6 @@ final class CameraScreenPreferences: ObservableObject {
     @Published var showCustom2: Bool { didSet { defaults.set(showCustom2, forKey: "incam.screen.c2") } }
     @Published var showMainControls: Bool { didSet { defaults.set(showMainControls, forKey: "incam.screen.controls") } }
     @Published var showQuickRow: Bool { didSet { defaults.set(showQuickRow, forKey: "incam.screen.quickRow") } }
-    /// The selected guide is the saved output framing. The capture pipeline
-    /// center-crops private and Photos copies after capture to that ratio.
-    @Published var saveFramedOutput: Bool { didSet { defaults.set(saveFramedOutput, forKey: "incam.screen.save-framed-output") } }
-    var framingGuide: Bool { !ratioShortcuts.isEmpty }
-    @Published var selectedRatio: CompositionRatio { didSet { defaults.set(selectedRatio.rawValue, forKey: "incam.screen.ratio") } }
-    @Published var ratioShortcuts: [CompositionRatio] {
-        didSet { defaults.set(ratioShortcuts.map(\.rawValue), forKey: "incam.screen.ratios") }
-    }
     private let defaults: UserDefaults
 
     init(defaults: UserDefaults = .standard) {
@@ -373,29 +321,6 @@ final class CameraScreenPreferences: ObservableObject {
         showCustom2 = defaults.bool(forKey: "incam.screen.c2")
         showMainControls = defaults.object(forKey: "incam.screen.controls") as? Bool ?? true
         showQuickRow = defaults.object(forKey: "incam.screen.quickRow") as? Bool ?? true
-        // Selected composition ratios are output ratios. Force this stored
-        // preference on so older installs cannot silently save the full frame.
-        saveFramedOutput = true
-        defaults.set(true, forKey: "incam.screen.save-framed-output")
-        selectedRatio = CompositionRatio(rawValue: defaults.string(forKey: "incam.screen.ratio") ?? "") ?? .fourThree
-        let saved = (defaults.stringArray(forKey: "incam.screen.ratios") ?? []).compactMap(CompositionRatio.init(rawValue:))
-        ratioShortcuts = defaults.object(forKey: "incam.screen.ratios") == nil ? [.fourThree, .sixteenNine, .square] : saved.reduce(into: []) { if !$0.contains($1) { $0.append($1) } }
-        if !ratioShortcuts.contains(selectedRatio), let first = ratioShortcuts.first { selectedRatio = first }
-    }
-
-    func toggleRatio(_ ratio: CompositionRatio) {
-        if ratioShortcuts.contains(ratio) { ratioShortcuts.removeAll { $0 == ratio } }
-        else { ratioShortcuts.append(ratio) }
-        if !ratioShortcuts.contains(selectedRatio), let first = ratioShortcuts.first { selectedRatio = first }
-    }
-
-    func setRatioShortcut(_ ratio: CompositionRatio, at index: Int) {
-        guard ratioShortcuts.indices.contains(index) else { return }
-        var ratios = ratioShortcuts
-        if let existing = ratios.firstIndex(of: ratio) { ratios.swapAt(existing, index) }
-        else { ratios[index] = ratio }
-        ratioShortcuts = ratios
-        if !ratios.contains(selectedRatio) { selectedRatio = ratios[0] }
     }
 }
 

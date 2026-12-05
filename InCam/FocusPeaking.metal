@@ -13,10 +13,10 @@ inline float focusPeakingLuma(float3 rgb) {
     return dot(rgb, float3(0.2126, 0.7152, 0.0722));
 }
 
-/// A compact 3x3 Sobel focus-peaking fragment. It returns transparent black
-/// for low-detail areas and a non-premultiplied red overlay for fine resolved
-/// contrast. This is intentionally an overlay, not a re-render of the camera
-/// image below it.
+/// A compact high-frequency focus-peaking fragment. It rejects ordinary broad
+/// object boundaries (which remain strong even when defocused) and only marks
+/// tightly resolved local detail. This is intentionally an overlay, not a
+/// re-render of the camera image below it.
 fragment float4 focusPeakingOverlay(
     FocusPeakingVertexOut vertexIn [[stage_in]],
     texture2d<float, access::sample> sourceTexture [[texture(0)]],
@@ -32,13 +32,25 @@ fragment float4 focusPeakingOverlay(
     const float bottomLeft = focusPeakingLuma(sourceTexture.sample(sourceSampler, uv + texel * float2(-1, 1)).rgb);
     const float bottom = focusPeakingLuma(sourceTexture.sample(sourceSampler, uv + texel * float2(0, 1)).rgb);
     const float bottomRight = focusPeakingLuma(sourceTexture.sample(sourceSampler, uv + texel * float2(1, 1)).rgb);
+    const float center = focusPeakingLuma(sourceTexture.sample(sourceSampler, uv).rgb);
 
     const float horizontal = -topLeft - 2.0 * left - bottomLeft + topRight + 2.0 * right + bottomRight;
     const float vertical = -topLeft - 2.0 * top - topRight + bottomLeft + 2.0 * bottom + bottomRight;
-    const float contrast = length(float2(horizontal, vertical));
+    const float edgeContrast = length(float2(horizontal, vertical));
 
-    // The lower threshold removes texture noise; the upper threshold turns
-    // only strongly resolved edges into full-red focus assistance.
-    const float opacity = smoothstep(0.14, 0.31, contrast) * 0.82;
+    // A defocused large edge can still pass a Sobel threshold. The discrete
+    // Laplacian measures local high-frequency detail instead: it rises for
+    // crisp one/few-pixel texture and falls away as that texture blurs. Using
+    // the four cardinal samples also rejects isolated sensor-noise speckles.
+    const float microDetail = abs(4.0 * center - left - right - top - bottom);
+    const float diagonalDetail = abs(4.0 * center - topLeft - topRight - bottomLeft - bottomRight);
+    const float resolvedDetail = max(microDetail, diagonalDetail * 0.5);
+
+    // Peaking must be decisive: broad, soft contrast and isolated red dots
+    // remain fully transparent. These gates are intentionally conservative;
+    // a future user sensitivity control can lower them without changing the
+    // core "no fuzzy edge" behavior.
+    const bool isResolved = edgeContrast >= 0.72 && resolvedDetail >= 0.24;
+    const float opacity = isResolved ? 0.82 : 0.0;
     return float4(1.0, 0.015, 0.0, opacity);
 }

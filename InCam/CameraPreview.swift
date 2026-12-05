@@ -231,10 +231,12 @@ final class PreviewHostView: UIView, UIGestureRecognizerDelegate {
         let uprightFrontTransform = isFrontCamera
             ? CGAffineTransform(scaleX: -1, y: -1)
             : .identity
-        // This is horizontal in display coordinates after the upright front
-        // transform, even though the combined source-space matrix is (1, -1).
+        // Reflect across the display's vertical (Y) axis after the front
+        // sensor is made upright. This fixes left/right reversal without
+        // changing the already-correct landscape orientation or saved media.
+        let yAxisReflection = CGAffineTransform(scaleX: -1, y: 1)
         let presentationTransform = isFrontCamera && frontPreviewMirrored
-            ? uprightFrontTransform.concatenating(CGAffineTransform(scaleX: -1, y: 1))
+            ? uprightFrontTransform.concatenating(yAxisReflection)
             : uprightFrontTransform
         previewLayer.setAffineTransform(presentationTransform)
         selectiveColorPreviewView?.transform = presentationTransform
@@ -273,6 +275,10 @@ final class MetalColorPreviewView: UIView, SelectiveColorPreviewSink, MTKViewDel
     private var pendingPeakingPixelBuffer: CVPixelBuffer?
     private var lastPeakingSubmissionTime: CFTimeInterval = 0
     private let peakingMinimumInterval: CFTimeInterval = 1.0 / 24.0
+    /// Do not reveal the MetalPetal view until it has rendered a real
+    /// transparent edge mask. On a slow or temporarily unavailable GPU, an
+    /// empty Metal surface must never replace AVCapture's live preview.
+    private var hasRenderedFocusPeakingFrame = false
 
     override init(frame: CGRect) {
         guard let device = MTLCreateSystemDefaultDevice(),
@@ -311,6 +317,7 @@ final class MetalColorPreviewView: UIView, SelectiveColorPreviewSink, MTKViewDel
         focusPeakingView.clearColor = MTLClearColorMake(0, 0, 0, 0)
         focusPeakingView.resizingMode = .aspectFill
         focusPeakingView.isOpaque = false
+        focusPeakingView.backgroundColor = .clear
         focusPeakingView.isUserInteractionEnabled = false
         focusPeakingView.isHidden = true
         addSubview(focusPeakingView)
@@ -368,8 +375,16 @@ final class MetalColorPreviewView: UIView, SelectiveColorPreviewSink, MTKViewDel
     /// AVCapture preview layer, avoiding a full-frame replacement render.
     func setFocusPeakingPreviewActive(_ active: Bool) {
         stateLock.lock()
+        let didChange = focusPeakingActive != active
         focusPeakingActive = active
-        if !active { pendingPeakingPixelBuffer = nil }
+        if didChange, !active {
+            pendingPeakingPixelBuffer = nil
+            hasRenderedFocusPeakingFrame = false
+        } else if didChange {
+            // Each MF activation must earn visibility with a fresh rendered
+            // overlay; stale drawables are never allowed to cover preview.
+            hasRenderedFocusPeakingFrame = false
+        }
         let colorPreviewActive = self.active
         stateLock.unlock()
         // Color Mix stays available, but focus peaking takes visual priority
@@ -377,8 +392,10 @@ final class MetalColorPreviewView: UIView, SelectiveColorPreviewSink, MTKViewDel
         // preview rather than a second full-frame compositing pass.
         updateColorPresentation(active: colorPreviewActive && !active,
                                 frameRate: colorPreviewActive ? 30 : nil)
-        DispatchQueue.main.async { [weak self] in
-            self?.focusPeakingView.isHidden = !active
+        if didChange {
+            DispatchQueue.main.async { [weak self] in
+                self?.focusPeakingView.isHidden = true
+            }
         }
         if !active {
             focusPeakingView.setImage(nil, renderCompletion: nil)
@@ -428,7 +445,19 @@ final class MetalColorPreviewView: UIView, SelectiveColorPreviewSink, MTKViewDel
         // hopping through the main queue. AVCapture drops late input frames,
         // so the viewfinder stays current under load instead of lagging.
         focusPeakingView.setImage(overlay) { [weak self] _ in
+            self?.revealFocusPeakingAfterFirstFrame()
             self?.finishFocusPeakingRender()
+        }
+    }
+
+    private func revealFocusPeakingAfterFirstFrame() {
+        stateLock.lock()
+        let shouldReveal = focusPeakingActive && !hasRenderedFocusPeakingFrame
+        if shouldReveal { hasRenderedFocusPeakingFrame = true }
+        stateLock.unlock()
+        guard shouldReveal else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.focusPeakingView.isHidden = false
         }
     }
 
